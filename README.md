@@ -40,8 +40,33 @@ hub/datos/reglas.py     semáforo de servicio (PRELIMINAR, por confirmar con Jur
 hub/datos/carga.py      lectura con copia en disco (.cache/, 6 h) o datos de ejemplo
 hub/ui/comun.py         estilos, barra, carga, novedades, pie
 hub/version.py          versión y ventana de novedades
-scripts/                probar_conexion.py · refrescar_datos.py
+scripts/                probar_conexion.py · refrescar_datos.py · carga_semanal.py
+hub/datos/semanal.py    reglas de la carga semanal (sin Notion)
+hub/datos/notion_escritura.py  escritura en Notion, solo para la carga semanal
 ```
+
+## Carga semanal de cobranza
+
+Pasa el reporte «Reporte_AntigSaldos_CxC SEM NN-vencidos-limpio.xlsx» (hoja Vencidos) a
+«Estatus Clientes Cobranza». Las reglas están en `hub/datos/semanal.py`.
+
+```powershell
+# 1) Prueba en seco: no escribe nada; deja el detalle en salida\plan_<fecha>.xlsx
+.venv\Scripts\python scripts\carga_semanal.py "Reporte_AntigSaldos_CxC SEM 50-vencidos-limpio.xlsx"
+# 2) Ya revisado, escribir en Notion (necesita NOTION_TOKEN_ESCRITURA en secrets.toml)
+.venv\Scripts\python scripts\carga_semanal.py "Reporte_AntigSaldos_CxC SEM 50-vencidos-limpio.xlsx" --aplicar
+```
+
+| Caso | Qué hace |
+|---|---|
+| Clave nueva | La agrega: Estado «Cliente», Prioridad Baja, Mes de Origen = mes de la carga, Vigente |
+| Clave que ya existe | Actualiza Saldo, Interés, Saldo Total, Documentos y Vencimiento; recalcula Prioridad y Estatus morosidad. **No toca el Estado** |
+| Pagado/Resuelto que ya no viene | Lo manda a la papelera de Notion |
+| Pagado/Resuelto que vuelve a salir | Regresa su Estado a «Cliente» (regla escrita en la propiedad Estado) |
+| Vigente que ya no viene y no está pagado | No lo toca; sale en el detalle como «revisar» |
+| Mes 7 o más desde el Mes de Origen | Estatus morosidad «Expirados» |
+
+`--fecha AAAA-MM-DD` cambia la fecha de la carga (para repetir una semana pasada).
 
 ## Desplegar en Cloud Run
 
