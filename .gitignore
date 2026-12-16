@@ -8,3 +8,6 @@ secrets*.toml
 env.yaml
 # CSV con datos de clientes: se quedan solo en la computadora
 docs/*.csv
+
+# Planes de la carga semanal (datos de clientes)
+salida/

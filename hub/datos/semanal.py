@@ -1,0 +1,349 @@
+"""Carga semanal de «Estatus Clientes Cobranza» a partir del reporte de antigüedad de saldos.
+
+Solo calcula QUÉ cambiaría (un plan); no escribe nada. La escritura la hace
+`scripts/carga_semanal.py --aplicar` con `notion_escritura.py`.
+
+Reglas (reunión con Luis, 15 dic 2026):
+1. Cliente nuevo (su clave no está en Notion): se agrega con Estado «Cliente» (gris, sin estatus),
+   Prioridad Baja, Mes de Origen = mes de la carga, y número, nombre y deuda.
+2. Cliente que ya existe: solo se actualizan saldo, interés, saldo total, documentos y vencimiento.
+   El Estado lo mueve Cobranza a mano y no se toca.
+3. Estado «Pagado/Resuelto» y ya no viene en el reporte: se elimina (va a la papelera de Notion).
+4. Prioridad por mes desde el Mes de Origen de Mora (mes 1 = mes en que el saldo entró a la base):
+   meses 1-2 Baja, 3-4 Media, 5-6 Alta.
+5. Pasado el mes 6: Estatus morosidad «Expirados» (después pasará a cartera jurídica; esa base
+   todavía no se toca).
+"""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from pathlib import Path
+
+import pandas as pd
+
+from .notion import propiedades
+
+# ---------------------------------------------------------------------------
+# Reglas (cambiarlas solo aquí)
+# ---------------------------------------------------------------------------
+
+# "origen": meses desde el Mes de Origen de Mora (reunión 15 dic).
+# "vencimiento": días de mora desde la fecha de vencimiento (descripción de la propiedad en Notion).
+BASE_PRIORIDAD = "origen"
+MESES_PRIORIDAD = [(2, "Baja"), (4, "Media"), (6, "Alta")]  # hasta el mes N -> prioridad
+DIAS_PRIORIDAD = [(60, "Baja"), (120, "Media")]  # más de 120 días -> Alta
+MESES_VIGENCIA = 6  # del mes 7 en adelante: Expirados
+
+PAGADO = "Pagado/Resuelto"
+ESTADO_NUEVO = "Cliente"
+VIGENTE, EXPIRADO = "Vigente", "Expirados"
+
+MESES = ["Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio", "Julio", "Agosto",
+         "Septiembre", "Octubre", "Noviembre", "Diciembre"]
+
+# Propiedades de Notion (nombres ya recortados, como los deja notion.propiedades).
+P = {
+    "clave": "Título", "cliente": "Cliente", "documentos": "Documentos", "vencimiento": "Vencimiento",
+    "saldo": "Saldo", "interes": "Interés", "saldo_total": "Saldo Total", "estado": "Estado",
+    "prioridad": "Prioridad", "morosidad": "Estatus morosidad", "fecha_morosidad": "Fecha de estatus morosidad",
+    "origen": "Mes de Origen de Mora", "sucursal": "Sucursal",
+}
+
+# Columnas del reporte (hoja «Vencidos») -> campo interno.
+COLUMNAS_REPORTE = {
+    "clave": "clave", "cliente": "cliente", "documentos": "documentos", "f ven": "vencimiento",
+    "saldo": "saldo", "interes": "interes", "saldo total": "saldo_total", "sucursal": "sucursal",
+}
+
+
+# ---------------------------------------------------------------------------
+# Meses y prioridad
+# ---------------------------------------------------------------------------
+
+
+def nombre_mes(d: date) -> str:
+    """date(2026, 12, 3) -> 'Diciembre 2026' (formato de «Mes de Origen de Mora»)."""
+    return f"{MESES[d.month - 1]} {d.year}"
+
+
+def leer_mes(texto: str | None) -> tuple[int, int] | None:
+    """'Diciembre 2026' -> (2026, 12); None si no se entiende."""
+    if not texto:
+        return None
+    partes = _sin_acentos(texto).lower().split()
+    if len(partes) != 2 or not partes[1].isdigit():
+        return None
+    nombres = [_sin_acentos(m).lower() for m in MESES]
+    if partes[0] not in nombres:
+        return None
+    return int(partes[1]), nombres.index(partes[0]) + 1
+
+
+def numero_mes(origen: tuple[int, int], hoy: date) -> int:
+    """Mes 1 = el mismo mes de origen; mes 2 = el siguiente, etc."""
+    return (hoy.year * 12 + hoy.month) - (origen[0] * 12 + origen[1]) + 1
+
+
+def prioridad(mes: int, vencimiento: date | None = None, hoy: date | None = None) -> str:
+    if BASE_PRIORIDAD == "vencimiento" and vencimiento and hoy:
+        dias = (hoy - vencimiento).days
+        return next((p for tope, p in DIAS_PRIORIDAD if dias <= tope), "Alta")
+    return next((p for tope, p in MESES_PRIORIDAD if mes <= tope), "Alta")
+
+
+def morosidad(mes: int) -> str:
+    return VIGENTE if mes <= MESES_VIGENCIA else EXPIRADO
+
+
+# ---------------------------------------------------------------------------
+# Reporte de Excel
+# ---------------------------------------------------------------------------
+
+
+def _sin_acentos(texto: str) -> str:
+    return "".join(c for c in unicodedata.normalize("NFKD", texto) if not unicodedata.combining(c))
+
+
+def _columna(nombre) -> str:
+    return " ".join(re.sub(r"[^a-z0-9]+", " ", _sin_acentos(str(nombre)).lower()).split())
+
+
+def normalizar_clave(valor) -> str:
+    """251 / '251' / 251.0 -> '00251' (así está el Título en Notion)."""
+    if valor is None or (isinstance(valor, float) and pd.isna(valor)):
+        return ""
+    texto = str(valor).strip()
+    if re.fullmatch(r"\d+\.0+", texto):
+        texto = texto.split(".")[0]
+    return texto.zfill(5) if texto.isdigit() else texto
+
+
+@dataclass
+class FilaReporte:
+    clave: str
+    cliente: str
+    documentos: int
+    vencimiento: date | None
+    saldo: float
+    interes: float
+    saldo_total: float
+    sucursal: str = ""
+
+
+def _fecha(v) -> date | None:
+    if v is None or (not isinstance(v, (date, datetime)) and pd.isna(v)):
+        return None
+    t = pd.to_datetime(v, errors="coerce", dayfirst=True)
+    return None if pd.isna(t) else t.date()
+
+
+def _texto(v) -> str:
+    if v is None or (isinstance(v, float) and pd.isna(v)):
+        return ""
+    return str(v).strip()
+
+
+def _numero(v) -> float:
+    n = pd.to_numeric(v, errors="coerce")
+    return 0.0 if pd.isna(n) else round(float(n), 2)
+
+
+def leer_reporte(ruta: str | Path, hoja: str | None = None) -> list[FilaReporte]:
+    """Lee el reporte de vencidos. Busca la hoja «Vencidos» (o la primera) y la fila con «Clave».
+
+    Si una clave sale en varias filas, se juntan: se suman saldos y documentos y queda el
+    vencimiento más antiguo.
+    """
+    libro = pd.read_excel(ruta, sheet_name=None, header=None, dtype=object)
+    if hoja is None:
+        hoja = next((h for h in libro if _columna(h) == "vencidos"), next(iter(libro)))
+    crudo = libro[hoja]
+    encabezado = next((i for i, fila in crudo.iterrows() if "clave" in {_columna(v) for v in fila if v is not None}), None)
+    if encabezado is None:
+        raise ValueError(f"La hoja «{hoja}» no tiene una columna «Clave».")
+    df = crudo.iloc[encabezado + 1:].copy()
+    df.columns = [_columna(c) for c in crudo.iloc[encabezado]]
+    faltan = [c for c in ("clave", "cliente", "saldo") if c not in df.columns]
+    if faltan:
+        raise ValueError(f"Faltan columnas en el reporte: {', '.join(faltan)}.")
+
+    juntas: dict[str, FilaReporte] = {}
+    for _, f in df.iterrows():
+        clave = normalizar_clave(f.get("clave"))
+        if not clave:
+            continue
+        fila = FilaReporte(
+            clave=clave,
+            cliente=_texto(f.get("cliente")),
+            documentos=int(_numero(f.get("documentos")) or 1),
+            vencimiento=_fecha(f.get("f ven")),
+            saldo=_numero(f.get("saldo")),
+            interes=_numero(f.get("interes")),
+            saldo_total=_numero(f.get("saldo total")) or _numero(f.get("saldo")) + _numero(f.get("interes")),
+            sucursal=_texto(f.get("sucursal")),
+        )
+        if clave in juntas:
+            a = juntas[clave]
+            a.documentos += fila.documentos
+            a.saldo = round(a.saldo + fila.saldo, 2)
+            a.interes = round(a.interes + fila.interes, 2)
+            a.saldo_total = round(a.saldo_total + fila.saldo_total, 2)
+            fechas = [d for d in (a.vencimiento, fila.vencimiento) if d]
+            a.vencimiento = min(fechas) if fechas else None
+        else:
+            juntas[clave] = fila
+    return list(juntas.values())
+
+
+# ---------------------------------------------------------------------------
+# Plan
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Cambio:
+    accion: str  # "alta", "actualizar", "eliminar", "revisar"
+    clave: str
+    cliente: str
+    valores: dict = field(default_factory=dict)  # propiedad de Notion -> valor nuevo (Python simple)
+    antes: dict = field(default_factory=dict)  # propiedad -> valor actual (solo las que cambian)
+    page_id: str | None = None
+    url: str | None = None
+    nota: str = ""
+
+
+@dataclass
+class Plan:
+    fecha: date
+    altas: list[Cambio] = field(default_factory=list)
+    actualizaciones: list[Cambio] = field(default_factory=list)
+    eliminaciones: list[Cambio] = field(default_factory=list)
+    revisar: list[Cambio] = field(default_factory=list)  # no se tocan; solo se avisan
+    sin_cambio: int = 0
+
+    def todos(self) -> list[Cambio]:
+        return self.altas + self.actualizaciones + self.eliminaciones + self.revisar
+
+
+def _iguales(a, b) -> bool:
+    if isinstance(a, float) or isinstance(b, float):
+        try:
+            return abs(float(a or 0) - float(b or 0)) < 0.005
+        except (TypeError, ValueError):
+            return False
+    return (a or None) == (b or None)
+
+
+def _deuda(f: FilaReporte, con_sucursal: bool) -> dict:
+    v = {
+        P["documentos"]: f.documentos,
+        P["vencimiento"]: f.vencimiento.isoformat() if f.vencimiento else None,
+        P["saldo"]: f.saldo,
+        P["interes"]: f.interes,
+        P["saldo_total"]: f.saldo_total,
+    }
+    if con_sucursal and f.sucursal:
+        v[P["sucursal"]] = f.sucursal
+    return v
+
+
+def _origen(p: dict, pagina: dict) -> tuple[tuple[int, int] | None, bool]:
+    """(año, mes) de origen y si hay que escribirlo (faltaba y se tomó de la fecha de creación)."""
+    origen = leer_mes(p.get(P["origen"]))
+    if origen:
+        return origen, False
+    creado = pd.to_datetime(pagina.get("created_time"), errors="coerce", utc=True)
+    if pd.isna(creado):
+        return None, False
+    creado = creado.tz_convert("America/Mexico_City")
+    return (creado.year, creado.month), True
+
+
+def planear(paginas: list[dict], reporte: list[FilaReporte], hoy: date, con_sucursal: bool = False) -> Plan:
+    """Compara Notion contra el reporte y arma la lista de cambios. No escribe nada."""
+    plan = Plan(fecha=hoy)
+    por_clave: dict[str, list[tuple[dict, dict]]] = {}
+    for pg in paginas:
+        p = propiedades(pg)
+        clave = normalizar_clave(p.get(P["clave"]))
+        if not clave:
+            plan.revisar.append(Cambio("revisar", "", p.get(P["cliente"]) or "", page_id=pg["id"],
+                                       url=pg.get("url"), nota="Sin clave en Título: no se puede comparar."))
+            continue
+        por_clave.setdefault(clave, []).append((pg, p))
+
+    en_reporte = {f.clave for f in reporte}
+
+    for f in reporte:
+        existentes = por_clave.get(f.clave, [])
+        if len(existentes) > 1:
+            plan.revisar.append(Cambio("revisar", f.clave, f.cliente,
+                                       nota=f"La clave está {len(existentes)} veces en Notion: no se tocó."))
+            continue
+        if not existentes:
+            valores = {P["clave"]: f.clave, P["cliente"]: f.cliente, **_deuda(f, con_sucursal),
+                       P["estado"]: ESTADO_NUEVO, P["prioridad"]: prioridad(1, f.vencimiento, hoy),
+                       P["morosidad"]: VIGENTE, P["fecha_morosidad"]: hoy.isoformat(),
+                       P["origen"]: nombre_mes(hoy)}
+            plan.altas.append(Cambio("alta", f.clave, f.cliente, valores, nota="Cliente nuevo"))
+            continue
+
+        pg, p = existentes[0]
+        nuevos = _deuda(f, con_sucursal)
+        notas = []
+        if not p.get(P["cliente"]):
+            nuevos[P["cliente"]] = f.cliente
+        origen, escribir_origen = _origen(p, pg)
+        if origen:
+            mes = numero_mes(origen, hoy)
+            nuevos[P["prioridad"]] = prioridad(mes, f.vencimiento, hoy)
+            nuevos[P["morosidad"]] = morosidad(mes)
+            if escribir_origen:
+                nuevos[P["origen"]] = nombre_mes(date(*origen, 1))
+            if mes > MESES_VIGENCIA:
+                notas.append(f"Mes {mes}: expirado, va a cartera jurídica")
+        else:
+            notas.append("Sin mes de origen: no se calculó prioridad")
+        if p.get(P["estado"]) == PAGADO:
+            # Descripción de «Estado» en Notion: si un Pagado/Resuelto vuelve a salir en el
+            # reporte (saldo nuevo o pago parcial), regresa a «Cliente».
+            nuevos[P["estado"]] = ESTADO_NUEVO
+            notas.append("Estaba Pagado/Resuelto y volvió a salir en el reporte")
+
+        cambian = {k: v for k, v in nuevos.items() if not _iguales(p.get(k), v)}
+        if P["morosidad"] in cambian:
+            cambian[P["fecha_morosidad"]] = hoy.isoformat()
+        if not cambian:
+            plan.sin_cambio += 1
+            continue
+        plan.actualizaciones.append(Cambio(
+            "actualizar", f.clave, p.get(P["cliente"]) or f.cliente, cambian,
+            {k: p.get(k) for k in cambian}, pg["id"], pg.get("url"), "; ".join(notas)))
+
+    for clave, existentes in por_clave.items():
+        if clave in en_reporte:
+            continue
+        for pg, p in existentes:
+            cliente = p.get(P["cliente"]) or ""
+            if p.get(P["estado"]) == PAGADO:
+                plan.eliminaciones.append(Cambio("eliminar", clave, cliente, page_id=pg["id"], url=pg.get("url"),
+                                                 nota="Pagado/Resuelto y ya no viene en el reporte"))
+            elif p.get(P["morosidad"]) == VIGENTE:
+                plan.revisar.append(Cambio("revisar", clave, cliente, page_id=pg["id"], url=pg.get("url"),
+                                           nota="Ya no viene en el reporte y no está en Pagado/Resuelto."))
+    return plan
+
+
+def tabla(plan: Plan) -> pd.DataFrame:
+    """El plan como tabla (para revisar en Excel antes de aplicar)."""
+    filas = []
+    for c in plan.todos():
+        detalle = "; ".join(f"{k}: {c.antes.get(k, '') if c.antes else ''} → {v}" if c.antes else f"{k}: {v}"
+                            for k, v in c.valores.items())
+        filas.append({"Acción": c.accion, "Clave": c.clave, "Cliente": c.cliente, "Cambios": detalle,
+                      "Nota": c.nota, "Notion": c.url or ""})
+    return pd.DataFrame(filas, columns=["Acción", "Clave", "Cliente", "Cambios", "Nota", "Notion"])

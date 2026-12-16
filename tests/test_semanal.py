@@ -1,0 +1,172 @@
+from datetime import date
+
+import pandas as pd
+import pytest
+
+from hub.datos import semanal as s
+from hub.datos.notion_escritura import a_notion
+
+HOY = date(2026, 12, 16)
+
+
+def _pagina(pid, clave, estado="Cliente", origen="Diciembre 2026", morosidad="Vigente", saldo=100.0,
+            prioridad="Baja", creado="2026-12-01T16:00:00.000Z", cliente="CLIENTE"):
+    def txt(t):
+        return [{"plain_text": t}] if t else []
+    return {
+        "id": pid, "url": f"https://notion.so/{pid}", "created_time": creado,
+        "properties": {
+            "Título": {"type": "title", "title": txt(clave)},
+            "Cliente": {"type": "rich_text", "rich_text": txt(cliente)},
+            "Estado": {"type": "status", "status": {"name": estado}},
+            "Mes de Origen de Mora": {"type": "select", "select": {"name": origen} if origen else None},
+            "Estatus morosidad": {"type": "select", "select": {"name": morosidad} if morosidad else None},
+            "Prioridad": {"type": "select", "select": {"name": prioridad} if prioridad else None},
+            "Saldo": {"type": "number", "number": saldo},
+            "Interés": {"type": "number", "number": 10.0},
+            "Saldo Total": {"type": "number", "number": saldo + 10},
+            "Documentos": {"type": "number", "number": 1},
+            "Vencimiento": {"type": "date", "date": {"start": "2026-11-01"}},
+        },
+    }
+
+
+def _fila(clave, saldo=100.0, cliente="CLIENTE"):
+    return s.FilaReporte(clave, cliente, 1, date(2026, 11, 1), saldo, 10.0, saldo + 10, "Hermosillo")
+
+
+def test_meses_y_prioridad():
+    assert s.nombre_mes(date(2026, 12, 3)) == "Diciembre 2026"
+    assert s.leer_mes("Septiembre 2026") == (2026, 9)
+    assert s.leer_mes("algo") is None
+    assert s.numero_mes((2026, 12), HOY) == 1
+    assert s.numero_mes((2026, 6), HOY) == 7  # junio en diciembre: ya expiró (reunión)
+    assert [s.prioridad(m) for m in range(1, 8)] == ["Baja", "Baja", "Media", "Media", "Alta", "Alta", "Alta"]
+    assert s.morosidad(6) == "Vigente" and s.morosidad(7) == "Expirados"
+
+
+def test_clave_a_cinco_digitos():
+    assert s.normalizar_clave(251) == "00251"
+    assert s.normalizar_clave("251.0") == "00251"
+    assert s.normalizar_clave("14170") == "14170"
+    assert s.normalizar_clave(None) == ""
+
+
+def test_cliente_nuevo_entra_gris_y_baja():
+    plan = s.planear([], [_fila("00251", cliente="RIGOBERTO")], HOY)
+    (alta,) = plan.altas
+    assert alta.valores["Estado"] == "Cliente"
+    assert alta.valores["Prioridad"] == "Baja"
+    assert alta.valores["Mes de Origen de Mora"] == "Diciembre 2026"
+    assert alta.valores["Estatus morosidad"] == "Vigente"
+    assert alta.valores["Título"] == "00251" and alta.valores["Cliente"] == "RIGOBERTO"
+    assert "Sucursal" not in alta.valores
+    assert s.planear([], [_fila("00251")], HOY, con_sucursal=True).altas[0].valores["Sucursal"] == "Hermosillo"
+
+
+def test_existente_solo_actualiza_deuda_y_no_toca_estado():
+    pg = _pagina("p1", "00251", estado="Promesa de pago", origen="Octubre 2026", prioridad="Baja")
+    plan = s.planear([pg], [_fila("00251", saldo=500.0)], HOY)
+    (c,) = plan.actualizaciones
+    assert c.valores["Saldo"] == 500.0 and c.antes["Saldo"] == 100.0
+    assert c.valores["Prioridad"] == "Media"  # octubre -> diciembre = mes 3
+    assert "Estado" not in c.valores and "Cliente" not in c.valores
+
+
+def test_sin_cambios_no_se_escribe():
+    plan = s.planear([_pagina("p1", "00251")], [_fila("00251")], HOY)
+    assert plan.sin_cambio == 1 and not plan.actualizaciones
+
+
+def test_expira_despues_del_mes_6():
+    pg = _pagina("p1", "00251", origen="Junio 2026", prioridad="Alta")
+    (c,) = s.planear([pg], [_fila("00251")], HOY).actualizaciones
+    assert c.valores["Estatus morosidad"] == "Expirados"
+    assert c.valores["Fecha de estatus morosidad"] == "2026-12-16"
+
+
+def test_pagado_que_ya_no_viene_se_elimina_y_los_demas_se_avisan():
+    pagado = _pagina("p1", "00001", estado="Pagado/Resuelto")
+    pendiente = _pagina("p2", "00002", estado="Promesa de pago")
+    plan = s.planear([pagado, pendiente], [], HOY)
+    assert [c.page_id for c in plan.eliminaciones] == ["p1"]
+    assert [c.page_id for c in plan.revisar] == ["p2"]
+
+
+def test_pagado_que_vuelve_a_salir_regresa_a_cliente():
+    pg = _pagina("p1", "00001", estado="Pagado/Resuelto")
+    plan = s.planear([pg], [_fila("00001", saldo=50.0)], HOY)
+    assert not plan.eliminaciones
+    assert plan.actualizaciones[0].valores["Estado"] == "Cliente"
+
+
+def test_sin_mes_de_origen_usa_fecha_de_creacion():
+    pg = _pagina("p1", "00251", origen=None, creado="2026-09-22T18:00:00.000Z", prioridad=None)
+    (c,) = s.planear([pg], [_fila("00251")], HOY).actualizaciones
+    assert c.valores["Mes de Origen de Mora"] == "Septiembre 2026"
+    assert c.valores["Prioridad"] == "Media"  # septiembre -> diciembre = mes 4
+
+
+def test_clave_repetida_en_notion_no_se_toca():
+    plan = s.planear([_pagina("p1", "00251"), _pagina("p2", "00251")], [_fila("00251", saldo=9.0)], HOY)
+    assert not plan.actualizaciones and plan.revisar[0].clave == "00251"
+
+
+def test_leer_reporte(tmp_path):
+    ruta = tmp_path / "reporte.xlsx"
+    df = pd.DataFrame({
+        "Clave": ["251", "251", "14170"], "Cliente": ["RIGO", "RIGO", "ANA"], "Documentos": [1, 2, 1],
+        "F. Ven": pd.to_datetime(["2026-10-23", "2026-09-01", "2026-11-21"]),
+        "Saldo": [100.0, 50.0, 10.0], "Interes": [1.0, 1.0, 0.5], "Saldo Total": [101.0, 51.0, 10.5],
+        "Sucursal": ["Occidente", "Occidente", None], "Vendedor": ["X", "X", "Y"],
+    })
+    with pd.ExcelWriter(ruta) as w:
+        pd.DataFrame({"a": [1]}).to_excel(w, sheet_name="Otra", index=False)
+        df.to_excel(w, sheet_name="Vencidos", index=False)
+    filas = {f.clave: f for f in s.leer_reporte(ruta)}
+    assert set(filas) == {"00251", "14170"}
+    r = filas["00251"]
+    assert (r.documentos, r.saldo, r.saldo_total, r.vencimiento) == (3, 150.0, 152.0, date(2026, 9, 1))
+    assert filas["14170"].sucursal == ""
+
+
+def test_formato_notion():
+    assert a_notion("select", "Baja") == {"select": {"name": "Baja"}}
+    assert a_notion("status", "Cliente") == {"status": {"name": "Cliente"}}
+    assert a_notion("date", None) == {"date": None}
+    assert a_notion("title", "00251")["title"][0]["text"]["content"] == "00251"
+    with pytest.raises(ValueError):
+        a_notion("people", [])
+
+
+def test_script_en_seco_no_escribe(tmp_path, monkeypatch):
+    import scripts.carga_semanal as cs
+
+    ruta = tmp_path / "r.xlsx"
+    pd.DataFrame({"Clave": ["251", "7"], "Cliente": ["RIGO", "ANA"], "Documentos": [1, 1],
+                  "F. Ven": pd.to_datetime(["2026-11-23", "2026-11-01"]), "Saldo": [5.0, 7.0],
+                  "Interes": [0.5, 0.7], "Saldo Total": [5.5, 7.7], "Sucursal": ["Occidente", "Mérida"]}
+                 ).to_excel(ruta, sheet_name="Vencidos", index=False)
+
+    class Falso:
+        escrituras = 0
+
+        def __init__(self, token):
+            pass
+
+        def data_source(self, ds):
+            return {"properties": {"Título": {}, "Cliente": {}}}
+
+        def consultar(self, ds):
+            return [_pagina("p1", "00251", saldo=1.0), _pagina("p2", "00009", estado="Pagado/Resuelto")]
+
+        def _peticion(self, *a, **k):
+            Falso.escrituras += 1
+
+    monkeypatch.setattr(cs, "ClienteNotion", Falso)
+    monkeypatch.setattr(cs, "leer", lambda clave: "ntn_prueba" if clave == "NOTION_TOKEN" else "")
+    monkeypatch.setattr(cs, "SALIDA", tmp_path / "salida")
+    assert cs.main([str(ruta), "--fecha", "2026-12-16"]) == 0
+    assert Falso.escrituras == 0
+    plan = pd.read_excel(tmp_path / "salida" / "plan_2026-12-16.xlsx")
+    assert sorted(plan["Acción"]) == ["actualizar", "alta", "eliminar"]
