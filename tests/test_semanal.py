@@ -85,12 +85,18 @@ def test_expira_despues_del_mes_6():
     assert c.valores["Fecha de estatus morosidad"] == "2026-12-16"
 
 
-def test_pagado_que_ya_no_viene_se_elimina_y_los_demas_se_avisan():
+def test_pagado_que_ya_no_viene_se_elimina_y_los_demas_no_se_tocan():
     pagado = _pagina("p1", "00001", estado="Pagado/Resuelto")
-    pendiente = _pagina("p2", "00002", estado="Promesa de pago")
+    pendiente = _pagina("p2", "00002", estado="Promesa de pago", origen="Octubre 2026")
     plan = s.planear([pagado, pendiente], [], HOY)
     assert [c.page_id for c in plan.eliminaciones] == ["p1"]
-    assert [c.page_id for c in plan.revisar] == ["p2"]
+    assert not plan.actualizaciones and not plan.revisar
+
+
+def test_no_viene_y_cumple_6_meses_solo_pasa_a_expirados():
+    pg = _pagina("p1", "00002", estado="Promesa de pago", origen="Junio 2026", saldo=1.0)
+    (c,) = s.planear([pg], [], HOY).actualizaciones
+    assert c.valores == {"Estatus morosidad": "Expirados", "Fecha de estatus morosidad": "2026-12-16"}
 
 
 def test_pagado_que_vuelve_a_salir_regresa_a_cliente():
