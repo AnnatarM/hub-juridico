@@ -63,7 +63,7 @@ Pasa el reporte «Reporte_AntigSaldos_CxC SEM NN-vencidos-limpio.xlsx» (hoja Ve
 | Clave que ya existe | Actualiza Saldo, Interés, Saldo Total, Documentos y Vencimiento; recalcula Prioridad y Estatus morosidad. **No toca el Estado** |
 | Pagado/Resuelto que ya no viene | Lo manda a la papelera de Notion |
 | Pagado/Resuelto que vuelve a salir | Regresa su Estado a «Cliente» (regla escrita en la propiedad Estado) |
-| Vigente que ya no viene y no está pagado | No lo toca; sale en el detalle como «revisar» |
+| Vigente que ya no viene y no está pagado | No lo toca. Solo si ya pasó el mes 6 cambia su Estatus morosidad a «Expirados» |
 | Mes 7 o más desde el Mes de Origen | Estatus morosidad «Expirados» |
 
 `--fecha AAAA-MM-DD` cambia la fecha de la carga (para repetir una semana pasada).

@@ -9,6 +9,7 @@ Reglas (reunión con Luis, 15 dic 2026):
 2. Cliente que ya existe: solo se actualizan saldo, interés, saldo total, documentos y vencimiento.
    El Estado lo mueve Cobranza a mano y no se toca.
 3. Estado «Pagado/Resuelto» y ya no viene en el reporte: se elimina (va a la papelera de Notion).
+   Si ya no viene y NO está pagado, se queda sin modificar (Luis, 17 dic), salvo que cumpla 6 meses.
 4. Prioridad por mes desde el Mes de Origen de Mora (mes 1 = mes en que el saldo entró a la base):
    meses 1-2 Baja, 3-4 Media, 5-6 Alta.
 5. Pasado el mes 6: Estatus morosidad «Expirados» (después pasará a cartera jurídica; esa base
@@ -222,7 +223,7 @@ class Plan:
     altas: list[Cambio] = field(default_factory=list)
     actualizaciones: list[Cambio] = field(default_factory=list)
     eliminaciones: list[Cambio] = field(default_factory=list)
-    revisar: list[Cambio] = field(default_factory=list)  # no se tocan; solo se avisan
+    revisar: list[Cambio] = field(default_factory=list)  # problemas de datos (sin clave, repetidas): no se tocan
     sin_cambio: int = 0
 
     def todos(self) -> list[Cambio]:
@@ -333,8 +334,15 @@ def planear(paginas: list[dict], reporte: list[FilaReporte], hoy: date, con_sucu
                 plan.eliminaciones.append(Cambio("eliminar", clave, cliente, page_id=pg["id"], url=pg.get("url"),
                                                  nota="Pagado/Resuelto y ya no viene en el reporte"))
             elif p.get(P["morosidad"]) == VIGENTE:
-                plan.revisar.append(Cambio("revisar", clave, cliente, page_id=pg["id"], url=pg.get("url"),
-                                           nota="Ya no viene en el reporte y no está en Pagado/Resuelto."))
+                # Luis (17 dic): si ya no viene y no está pagado, se queda como está. Solo cambia
+                # cuando cumple los 6 meses: pasa a Expirados (sin escribir ningún otro dato).
+                origen, _ = _origen(p, pg)
+                if origen and (mes := numero_mes(origen, hoy)) > MESES_VIGENCIA:
+                    plan.actualizaciones.append(Cambio(
+                        "actualizar", clave, cliente,
+                        {P["morosidad"]: EXPIRADO, P["fecha_morosidad"]: hoy.isoformat()},
+                        {P["morosidad"]: VIGENTE, P["fecha_morosidad"]: p.get(P["fecha_morosidad"])},
+                        pg["id"], pg.get("url"), f"Mes {mes}: expirado, va a cartera jurídica (ya no viene en el reporte)"))
     return plan
 
 

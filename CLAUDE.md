@@ -20,7 +20,8 @@ Contexto para Claude Code. Responde en **español de México**, de forma clara y
   corre antes en seco y se revisa con Annatar.
 - **Reglas de la carga semanal** (`hub/datos/semanal.py`, reunión con Luis del 15 dic 2026): nuevos con
   Estado «Cliente» y Prioridad Baja; existentes solo saldo/interés/documentos/vencimiento (el Estado lo
-  mueve Cobranza); Pagado/Resuelto que ya no viene se elimina; prioridad por mes desde el Mes de Origen
+  mueve Cobranza); Pagado/Resuelto que ya no viene se elimina;
+  los que ya no vienen sin estar pagados no se tocan (solo pasan a «Expirados» al mes 7, Luis 17 dic); prioridad por mes desde el Mes de Origen
   (1-2 Baja, 3-4 Media, 5-6 Alta) y del mes 7 en adelante «Expirados». La base de expirados (cartera
   jurídica, mensual) y la propiedad oculta «No Resuelto» siguen sin definir: no inventarlas.
 - Lo más sencillo posible: pocos datos (lo pidió Luis). Desde v0.1.2 (8 dic 2026, pedido por Annatar) hay

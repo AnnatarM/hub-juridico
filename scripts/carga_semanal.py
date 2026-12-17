@@ -37,7 +37,7 @@ def _resumen(plan: semanal.Plan, total_reporte: int) -> str:
         f"  Existentes que cambian:       {len(plan.actualizaciones)}\n"
         f"  Existentes sin cambio:        {plan.sin_cambio}\n"
         f"  Pagado/Resuelto (se eliminan): {len(plan.eliminaciones)}\n"
-        f"  Para revisar (no se tocan):   {len(plan.revisar)}"
+        f"  Sin clave o repetidos (no se tocan): {len(plan.revisar)}"
     )
 
 
