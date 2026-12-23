@@ -32,7 +32,9 @@ def _secreto(clave: str) -> str:
     if os.environ.get(clave, "").strip():
         return os.environ[clave].strip()
     try:
-        return (st.secrets.get(clave) or "").strip()
+        # str(): en secrets.toml un valor sin comillas (CARGA_SEMANAL = true) llega como bool, no como texto.
+        valor = st.secrets.get(clave)
+        return "" if valor is None else str(valor).strip()
     except Exception:  # no existe secrets.toml
         return ""
 
@@ -69,7 +71,8 @@ def _datos_cacheados(forzar: bool, version: int = carga.VERSION_CACHE) -> carga.
     return d
 
 
-def pantalla_carga():
+def pantalla_carga(titulo: str = "Preparando el Hub", pasos: tuple = ("Cobranza vigente", "Cobranza jurídica"),
+                   sub: str = "Leyendo Notion. La primera vez del día tarda unos segundos."):
     """Pantalla de carga de marca mientras se lee Notion. Devuelve el contenedor para quitarla."""
     ph = st.empty()
     try:
@@ -82,10 +85,10 @@ def pantalla_carga():
         st.image("assets/logo-blanco.png" if tema() == "dark" else "assets/logo.png", width=113)
         st.html(
             '<div role="status" aria-live="polite" class="carga-texto">'
-            '<p class="carga-titulo">Preparando el Hub</p>'
+            f'<p class="carga-titulo">{html.escape(titulo)}</p>'
             '<div class="carga-barra" aria-hidden="true"><i></i></div>'
-            '<p class="carga-pasos"><span>Cobranza vigente</span><span>Cobranza jurídica</span></p>'
-            '<p class="carga-sub">Leyendo Notion. La primera vez del día tarda unos segundos.</p>'
+            '<p class="carga-pasos">' + "".join(f"<span>{html.escape(p)}</span>" for p in pasos) + "</p>"
+            f'<p class="carga-sub">{html.escape(sub)}</p>'
             "</div>"
         )
     return ph
@@ -205,7 +208,7 @@ def cerrar_por_inactividad() -> None:
 _CSS_OSCURO = """<style>
         :root {
             --tinta: #F3F4F6; --texto: #C3C8D0; --apagado: #9CA3AF;
-            --fondo: #161717; --fondo-2: #2A3445; --linea: #3A4558; --superficie: #1C2536;
+            --pagina: #161717; --fondo: #161717; --fondo-2: #2A3445; --linea: #3A4558; --superficie: #1C2536;
             --anillo: rgba(255,255,255,.22); --foco: #8EA2FF;  /* foco 7.4:1 sobre el fondo */
             --sombra-tarjeta: #3A4558 0 0 0 1px, rgba(0,0,0,.25) 0 4px 8px 0,
                               rgba(0,0,0,.2) 0 16px 16px 0;
@@ -232,7 +235,7 @@ def estilos() -> None:
         :root {
             --azul: #2142E7; --azul-osc: #182FA5;
             --tinta: #111827; --texto: #4B5563; --apagado: #70747D;
-            --fondo: #F9FAFB; --fondo-2: #F3F4F6; --linea: #E5E7EB; --superficie: #FFFFFF;
+            --pagina: #FFFFFF; --fondo: #F9FAFB; --fondo-2: #F3F4F6; --linea: #E5E7EB; --superficie: #FFFFFF;
             --anillo: rgba(17,24,39,.16); --foco: #2142E7;
             /* Barra flotante de vidrio (desviación del md, que la pide plana y sin sombra). */
             --barra-fondo: rgba(255,255,255,.80); --barra-borde: rgba(17,24,39,.10);
@@ -366,7 +369,9 @@ def estilos() -> None:
            iluminan por turno. Solo opacity/transform (no animan el layout). */
         /* Capa fija del tamaño de la ventana: centra el mensaje en horizontal y vertical sin
            depender de alturas; bajo la barra superior y sin tapar clics. */
+        /* Fondo del tema: al volver a leer Notion tapa lo que ya estaba en pantalla (gris de "viejo"). */
         .st-key-carga { position: fixed; inset: 0; z-index: 5; pointer-events: none;
+                        background: var(--pagina);
                         display: flex; flex-direction: column; align-items: center; justify-content: center;
                         text-align: center; gap: 1.5rem !important; }
         .st-key-carga img { margin: 0 auto; }

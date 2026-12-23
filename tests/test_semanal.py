@@ -220,3 +220,29 @@ def test_vista_carga_solo_con_bandera(monkeypatch):
     valores.clear()
     valores["NOTION_TOKEN_ESCRITURA"] = "ntn_x"
     assert comun.carga_semanal_activa()
+
+
+@pytest.mark.parametrize("valor", [True, "true", 1])
+def test_bandera_sin_comillas_en_secrets(monkeypatch, valor):
+    """CARGA_SEMANAL = true (sin comillas) llega como bool desde secrets.toml y debe contar."""
+    from hub.ui import comun
+
+    monkeypatch.delenv("CARGA_SEMANAL", raising=False)
+    monkeypatch.delenv("NOTION_TOKEN_ESCRITURA", raising=False)
+    monkeypatch.setattr(comun.st, "secrets", {"CARGA_SEMANAL": valor})
+    assert comun.carga_semanal_activa()
+
+
+def test_detalle_legible_un_cambio_por_renglon():
+    c = s.Cambio("actualizar", "00251", "X", {"Interés": 265.6545, "Vencimiento": "2026-11-23", "Prioridad": "Media"},
+                 {"Interés": 531.309, "Vencimiento": "2026-10-23", "Prioridad": None})
+    assert s.detalle(c, sep="\n") == ("Interés: $531.31 → $265.65\nVencimiento: 23/10/2026 → 23/11/2026\n"
+                                      "Prioridad: — → Media")
+    assert s.formato("Saldo Total", 12760.0) == "$12,760.00"
+
+
+def test_renglones_un_cambio_por_fila():
+    c = s.Cambio("actualizar", "00251", "X", {"Saldo": 500.0, "Prioridad": "Media"}, {"Saldo": 100.0, "Prioridad": "Baja"})
+    assert s.renglones(c) == [("Saldo", "$100.00", "$500.00"), ("Prioridad", "Baja", "Media")]
+    alta = s.Cambio("alta", "1", "Y", {"Título": "00001", "Saldo": 5.0, "Vencimiento": None})
+    assert s.renglones(alta, omitir=("Título",)) == [("Saldo", "—", "$5.00")]

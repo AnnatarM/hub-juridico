@@ -405,12 +405,50 @@ def aplicar(plan: Plan, escritor, avance=None) -> list[tuple[Cambio, str | None]
     return resultados
 
 
-def detalle(c: Cambio) -> str:
-    """'Saldo: 100 → 500; Prioridad: Baja → Media' (o solo los valores, en un alta)."""
+_PESOS = {P["saldo"], P["interes"], P["saldo_total"]}
+_FECHAS = {P["vencimiento"], P["fecha_morosidad"]}
+
+
+def formato(propiedad: str, v) -> str:
+    """Valor legible: pesos con comas y 2 decimales, fechas dd/mm/aaaa, vacío como «—»."""
+    if v in (None, ""):
+        return "—"
+    if propiedad in _PESOS:
+        try:
+            return f"${float(v):,.2f}"
+        except (TypeError, ValueError):
+            return str(v)
+    if propiedad in _FECHAS:
+        try:
+            return date.fromisoformat(str(v)[:10]).strftime("%d/%m/%Y")
+        except ValueError:
+            return str(v)
+    if propiedad == P["documentos"] and isinstance(v, float) and v.is_integer():
+        return str(int(v))
+    return str(v)
+
+
+def renglones(c: Cambio, omitir: tuple = ()) -> list[tuple[str, str, str]]:
+    """Un (campo, antes, ahora) por cada propiedad que cambia, ya con formato. En un alta, antes = «—»."""
+    if c.accion == "eliminar":
+        return [("Registro", "Pagado/Resuelto", "A la papelera de Notion")]
+    if c.accion == "revisar":
+        return [("Registro", "—", "No se toca")]
     if c.antes:
-        return "; ".join(f"{k}: {c.antes.get(k) if c.antes.get(k) not in (None, '') else '—'} → {v}"
-                         for k, v in c.valores.items())
-    return "; ".join(f"{k}: {v}" for k, v in c.valores.items() if v not in (None, ""))
+        return [(k, formato(k, c.antes.get(k)), formato(k, v)) for k, v in c.valores.items()]
+    return [(k, "—", formato(k, v)) for k, v in c.valores.items() if v not in (None, "") and k not in omitir]
+
+
+def detalle(c: Cambio, sep: str = "; ", omitir: tuple = ()) -> str:
+    """'Saldo: $100.00 → $500.00; Prioridad: Baja → Media' (o solo los valores, en un alta).
+
+    `sep="\n"` deja un cambio por renglón (pantalla). `omitir`: propiedades que no se muestran.
+    """
+    if c.antes:
+        partes = [f"{k}: {formato(k, c.antes.get(k))} → {formato(k, v)}" for k, v in c.valores.items()]
+    else:
+        partes = [f"{k}: {formato(k, v)}" for k, v in c.valores.items() if v not in (None, "") and k not in omitir]
+    return sep.join(partes)
 
 
 def tabla(plan: Plan) -> pd.DataFrame:
