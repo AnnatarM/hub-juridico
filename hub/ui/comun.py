@@ -10,11 +10,22 @@ import time
 
 import streamlit as st
 from streamlit.errors import StreamlitDuplicateElementKey
-import streamlit.components.v1 as components
 
 from hub import version
 from hub.datos import carga
 from hub.datos.notion import explicar_error
+
+_ALT_SCRIPT = "Script del HUB"
+
+
+def _script(codigo: str) -> None:
+    """Corre HTML con <script> en un iframe invisible (st.iframe reemplaza a components.v1.html).
+
+    st.iframe no acepta height=0 (y con "content" mide la altura y da errores en la consola): va
+    con 1 px y un título fijo, y el CSS de estilos() lo deja en 0 px, igual que antes.
+    """
+    st.iframe(codigo, height=1, alt=_ALT_SCRIPT)
+
 
 def _secreto(clave: str) -> str:
     """Valor de una variable de entorno o, si no está, de .streamlit/secrets.toml."""
@@ -139,14 +150,12 @@ def cambiar_tema() -> None:
     """
     nuevo = "Light" if tema() == "dark" else "Dark"
     rutas = [f"/{p}" for p in _PAGINAS_URL]
-    components.html(
+    _script(
         f"""<script>
         const w = window.parent;
         for (const r of {rutas!r}) w.localStorage.setItem(`stActiveTheme-${{r}}-v2`, '"{nuevo}"');
         w.location.reload();
-        </script>""",
-        height=0,
-    )
+        </script>""")
 
 
 _MIN_INACTIVIDAD = 20  # minutos sin mouse/teclado antes de cerrar la conexión (variable HUB_INACTIVIDAD_MIN)
@@ -181,7 +190,7 @@ def cerrar_por_inactividad() -> None:
     except ValueError:
         minutos = _MIN_INACTIVIDAD
     js = _PAUSA_JS.replace("__MS__", str(int(minutos * 60_000)))
-    components.html(
+    _script(
         f"""<script>
         const d = window.parent.document;
         if (!window.parent.__hubInactividad) {{
@@ -189,9 +198,7 @@ def cerrar_por_inactividad() -> None:
           s.textContent = {json.dumps(js)};
           d.head.appendChild(s);
         }}
-        </script>""",
-        height=0,
-    )
+        </script>""")
 
 
 # Valores del tema oscuro para las piezas propias (barra, tarjetas, botones).
@@ -307,6 +314,9 @@ def estilos() -> None:
             .st-key-nav { width: 100% !important; justify-content: space-between; } }
         /* Lo que se desplaza a la vista (detalle del cliente, foco con Tab) no debe quedar bajo la barra. */
         [data-testid="stMain"] { scroll-padding-top: 96px; }
+        /* Iframes de _script(): solo corren código; alto 0 como el antiguo components.html(height=0). */
+        iframe[title="Script del HUB"],
+        [data-testid="stElementContainer"]:has(> iframe[title="Script del HUB"]) { height: 0 !important; flex-basis: 0 !important; }
         .st-key-detalle { scroll-margin-top: 96px; }
         .st-key-barra [data-testid="stElementToolbar"] { display: none; }
         .st-key-barra [data-testid="stElementContainer"]:has(iframe) { display: none; }  /* scripts: sin hueco */
@@ -729,7 +739,7 @@ function montar(hero) {
 
 def fondo_aurora() -> None:
     """Monta el fondo animado en el panel de título (va dentro de st.container(key="hero"))."""
-    components.html(
+    _script(
         f"""<script>
         const w = window.parent, d = w.document;
         if (w.__auroraVersion !== 4) {{
@@ -740,9 +750,7 @@ def fondo_aurora() -> None:
         // El panel puede tardar un instante en aparecer: se intenta unas veces.
         let n = 0; (function intenta() {{ w.__auroraMontar();
           if (!d.querySelector('.st-key-hero > .aurora') && n++ < 20) setTimeout(intenta, 100); }})();
-        </script>""",
-        height=0,
-    )
+        </script>""")
 
 
 _ESCAPES_MD = {ord(c): "\\" + c for c in "\\`*_{}[]()#+-.!|<>~$:"}
@@ -771,7 +779,7 @@ _TITULO_JS = """
 
 def idioma_y_titulo(vista: str) -> None:
     """Idioma de la página (es) y título de la pestaña con el nombre de la vista (lectores de pantalla e historial)."""
-    components.html(
+    _script(
         f"""<script>
         const w = window.parent, d = w.document;
         d.documentElement.lang = 'es';
@@ -782,9 +790,7 @@ def idioma_y_titulo(vista: str) -> None:
           d.head.appendChild(s);
         }}
         d.title = w.__hubTitulo;
-        </script>""",
-        height=0,
-    )
+        </script>""")
 
 
 def carga_semanal_activa() -> bool:
@@ -857,11 +863,9 @@ def _ventana_novedades() -> None:
         _novedades_vistas()
         st.rerun()
     # Se recuerda en cuanto se muestra: en la siguiente entrada ya no sale.
-    components.html(
+    _script(
         f"""<script>window.parent.document.cookie =
-        "{_COOKIE_NOVEDADES}={version.NOVEDADES_VERSION}; max-age=31536000; path=/; SameSite=Lax";</script>""",
-        height=0,
-    )
+        "{_COOKIE_NOVEDADES}={version.NOVEDADES_VERSION}; max-age=31536000; path=/; SameSite=Lax";</script>""")
 
 
 def novedades() -> None:
