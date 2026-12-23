@@ -787,12 +787,24 @@ def idioma_y_titulo(vista: str) -> None:
     )
 
 
-def barra_superior(titulo: str = "Consulta de clientes") -> None:
-    """Barra superior: logo a la izquierda y a la derecha "Actualizar" (azul, recarga Notion) y el
-    cambio de tema. Hay una sola vista y no hay inicio de sesión, así que no lleva navegación ni perfil."""
+def carga_semanal_activa() -> bool:
+    """La vista «Carga semanal» solo sale en la computadora de quien hace la carga: con CARGA_SEMANAL = true
+    o con NOTION_TOKEN_ESCRITURA. En el Cloud Run de las sucursales no se pone ninguno de los dos."""
+    return _secreto("CARGA_SEMANAL").lower() in ("1", "true", "si", "sí") or bool(_secreto("NOTION_TOKEN_ESCRITURA"))
+
+
+def barra_superior(titulo: str = "Consulta de clientes", vistas: list | None = None, actual=None) -> None:
+    """Barra superior: logo, las vistas (si hay más de una), y a la derecha "Actualizar" (azul, recarga
+    Notion) y el cambio de tema. No hay inicio de sesión, así que no lleva perfil."""
     idioma_y_titulo(titulo)
     with st.container(key="barra", horizontal=True, vertical_alignment="center", gap="medium"):
         st.image("assets/logo.png", width=113)  # 24px de alto
+        if vistas and len(vistas) > 1:
+            with st.container(key="nav", horizontal=True, width="content", vertical_alignment="center"):
+                for i, v in enumerate(vistas):
+                    activa = actual is not None and v.url_path == actual.url_path
+                    with st.container(key=f"{'activa' if activa else 'vista'}-{i}", width="content"):
+                        st.page_link(v, label=v.title, icon=v.icon)
         st.space("stretch")
         if st.button("Actualizar", icon=":material/refresh:", type="primary",
                      help="Volver a leer Notion"):
