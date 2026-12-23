@@ -85,12 +85,48 @@ def test_expira_despues_del_mes_6():
     assert c.valores["Fecha de estatus morosidad"] == "2026-12-16"
 
 
-def test_pagado_que_ya_no_viene_se_elimina_y_los_demas_no_se_tocan():
-    pagado = _pagina("p1", "00001", estado="Pagado/Resuelto")
+def test_pagado_que_ya_no_viene_se_liquida_y_los_demas_no_se_tocan():
+    pagado = _pagina("p1", "00001", estado="Pagado/Resuelto", saldo=250.0)
+    ya_liquidado = _pagina("p3", "00003", estado="Pagado/Resuelto", morosidad="liquidado")
     pendiente = _pagina("p2", "00002", estado="Promesa de pago", origen="Octubre 2026")
-    plan = s.planear([pagado, pendiente], [], HOY)
-    assert [c.page_id for c in plan.eliminaciones] == ["p1"]
-    assert not plan.actualizaciones and not plan.revisar
+    plan = s.planear([pagado, ya_liquidado, pendiente], [], HOY)
+    assert not plan.eliminaciones and not plan.revisar
+    (c,) = plan.actualizaciones
+    assert c.page_id == "p1" and c.caso == "liquida" and c.saldo == 250.0
+    assert c.valores == {"Estatus morosidad": "liquidado", "Fecha de estatus morosidad": "2026-12-16"}
+
+
+def test_liquidado_que_vuelve_a_salir_regresa_a_vigente():
+    pg = _pagina("p1", "00001", estado="Pagado/Resuelto", morosidad="liquidado")
+    (c,) = s.planear([pg], [_fila("00001", saldo=80.0)], HOY).actualizaciones
+    assert c.valores["Estatus morosidad"] == "Vigente" and c.valores["Estado"] == "Cliente"
+
+
+def _vacia(pid, cliente=""):
+    return {"id": pid, "url": f"https://notion.so/{pid}", "created_time": "2026-09-22T18:00:00.000Z",
+            "properties": {"Título": {"type": "title", "title": []},
+                           "Cliente": {"type": "rich_text", "rich_text": [{"plain_text": cliente}] if cliente else []},
+                           "Saldo": {"type": "number", "number": None},
+                           "Estado": {"type": "status", "status": {"name": "Cliente"}},
+                           "Antecedentes Juridicos ": {"type": "relation", "relation": []}}}
+
+
+def test_paginas_vacias_se_eliminan_solo_si_tambien_el_cuerpo_esta_vacio():
+    paginas = [_vacia("v1"), _vacia("v2"), _vacia("c1", cliente="ALGO")]
+    assert s.candidatas_vacias(paginas) == ["v1", "v2"]
+    plan = s.planear(paginas, [], HOY, con_cuerpo={"v2"})
+    assert [c.page_id for c in plan.eliminaciones] == ["v1"]
+    assert sorted(c.page_id for c in plan.revisar) == ["c1", "v2"]
+    # Sin revisar el cuerpo no se borra nada
+    assert not s.planear(paginas, [], HOY).eliminaciones
+
+
+def test_pre_informe_suma_solo_saldo():
+    pagado = _pagina("p1", "00001", estado="Pagado/Resuelto", saldo=1000.0)
+    viejo = _pagina("p3", "00003", origen="Junio 2026")
+    plan = s.planear([pagado, viejo], [_fila("00003"), _fila("00009", saldo=300.0), _fila("00010", saldo=50.5)], HOY)
+    r = s.resumen(plan)
+    assert (r.nuevos, r.monto_nuevos, r.liquidados, r.monto_liquidado, r.expiran) == (2, 350.5, 1, 1000.0, 1)
 
 
 def test_no_viene_y_cumple_6_meses_solo_pasa_a_expirados():
@@ -175,7 +211,7 @@ def test_script_en_seco_no_escribe(tmp_path, monkeypatch):
     assert cs.main([str(ruta), "--fecha", "2026-12-16"]) == 0
     assert Falso.escrituras == 0
     plan = pd.read_excel(tmp_path / "salida" / "plan_2026-12-16.xlsx")
-    assert sorted(plan["Acción"]) == ["actualizar", "alta", "eliminar"]
+    assert sorted(plan["Acción"]) == ["actualizar", "actualizar", "alta"]
 
 
 def test_casos_y_aplicar():
@@ -184,7 +220,7 @@ def test_casos_y_aplicar():
     viejo = _pagina("p3", "00003", origen="Junio 2026", saldo=1.0)
     plan = s.planear([pagado, volvio, viejo, _pagina("p4", "")], [_fila("00002"), _fila("00003"), _fila("00009")], HOY)
     grupos = s.por_caso(plan)
-    assert list(grupos) == ["nuevo", "volvio", "expira", "eliminar", "sin_clave"]
+    assert list(grupos) == ["nuevo", "volvio", "expira", "liquida", "sin_clave"]
 
     class Escritor:
         def __init__(self):
@@ -204,7 +240,7 @@ def test_casos_y_aplicar():
     e = Escritor()
     avance = []
     res = s.aplicar(plan, e, lambda i, n: avance.append((i, n)))
-    assert e.hechos == [("crear", "00009"), ("actualizar", "p2"), ("eliminar", "p1")]
+    assert e.hechos == [("crear", "00009"), ("actualizar", "p2"), ("actualizar", "p1")]
     assert [c.clave for c, err in res if err] == ["00003"]
     assert avance[-1] == (4, 4)
 

@@ -23,21 +23,26 @@ from zoneinfo import ZoneInfo
 RAIZ = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(RAIZ))
 
-from hub.datos import semanal  # noqa: E402
-from hub.datos.notion import ClienteNotion, claves_token, explicar_error, fuentes  # noqa: E402
+from hub.datos import registro, semanal  # noqa: E402
+from hub.datos.notion import REGISTRO_CARGAS, ClienteNotion, claves_token, explicar_error, fuentes  # noqa: E402
 from scripts.refrescar_datos import leer  # noqa: E402
 
 SALIDA = RAIZ / "salida"
 
 
 def _resumen(plan: semanal.Plan, total_reporte: int) -> str:
+    r = semanal.resumen(plan)
+    no_se_tocan = len(plan.revisar)
     return (
         f"Reporte: {total_reporte} clientes · fecha de carga {plan.fecha:%d/%m/%Y}\n"
-        f"  Nuevos (se agregan):          {len(plan.altas)}\n"
-        f"  Existentes que cambian:       {len(plan.actualizaciones)}\n"
+        f"  Pre-informe (sobre el Saldo, sin interés)\n"
+        f"    Ingresado (liquidados):     ${r.monto_liquidado:,.2f}  ({r.liquidados} clientes)\n"
+        f"    Saldo de clientes nuevos:   ${r.monto_nuevos:,.2f}  ({r.nuevos} clientes)\n"
+        f"  Pasan a Expirados:            {r.expiran}\n"
+        f"  Existentes que cambian:       {r.actualizados}\n"
         f"  Existentes sin cambio:        {plan.sin_cambio}\n"
-        f"  Pagado/Resuelto (se eliminan): {len(plan.eliminaciones)}\n"
-        f"  Sin clave o repetidos (no se tocan): {len(plan.revisar)}"
+        f"  Páginas vacías (a la papelera): {r.vacias}\n"
+        f"  Sin clave con datos o repetidos (no se tocan): {no_se_tocan}"
     )
 
 
@@ -47,6 +52,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--aplicar", action="store_true", help="escribir en Notion (sin esto, solo prueba en seco)")
     ap.add_argument("--fecha", help="fecha de la carga AAAA-MM-DD (por omisión, hoy en Ciudad de México)")
     ap.add_argument("--hoja", help="nombre de la hoja (por omisión «Vencidos» o la primera)")
+    ap.add_argument("--repetir", action="store_true", help="aplicar aunque esa semana ya esté en el registro")
     a = ap.parse_args(argv)
 
     hoy = date.fromisoformat(a.fecha) if a.fecha else datetime.now(ZoneInfo("America/Mexico_City")).date()
@@ -75,12 +81,21 @@ def main(argv: list[str] | None = None) -> int:
             esquema = cliente.data_source(ds).get("properties", {})
             con_sucursal = any(" ".join(n.split()) == semanal.P["sucursal"] for n in esquema)
         paginas = list(cliente.consultar(ds))
+        con_cuerpo = {pid for pid in semanal.candidatas_vacias(paginas) if cliente.tiene_contenido(pid)}
     except Exception as e:  # noqa: BLE001
         print(explicar_error(e, detalle_tecnico=True))
         return 1
 
-    plan = semanal.planear(paginas, reporte, hoy, con_sucursal=con_sucursal)
+    ds_registro = leer("NOTION_REGISTRO_CARGAS") or REGISTRO_CARGAS
+    reg, problema = registro.abrir(cliente, ds_registro)
+    if problema:
+        print(f"Aviso: {problema}")
+    avisar = registro.aviso(reg.cargas, hoy, registro.semana_de(a.reporte.name))
+
+    plan = semanal.planear(paginas, reporte, hoy, con_sucursal=con_sucursal, con_cuerpo=con_cuerpo)
     print(_resumen(plan, len(reporte)))
+    if avisar:
+        print(f"\n{'¡OJO! ' if avisar[0] != 'info' else ''}{avisar[1]}")
     if not con_sucursal:
         print("  (La base aún no tiene la propiedad «Sucursal»: no se escribe la sucursal.)")
 
@@ -96,6 +111,10 @@ def main(argv: list[str] | None = None) -> int:
         print("\nPrueba en seco: no se escribió nada. Revisa el detalle y corre de nuevo con --aplicar.")
         return 0
 
+    if avisar and avisar[0] == "error" and not a.repetir:
+        print("No se aplicó. Si de verdad quieres repetir esta semana, corre de nuevo con --repetir.")
+        return 1
+
     resultados = semanal.aplicar(plan, cliente)
     errores = 0
     for c, error in resultados:
@@ -103,6 +122,18 @@ def main(argv: list[str] | None = None) -> int:
             errores += 1
             print(f"  ✗ {c.accion} {c.clave} {c.cliente}: {error}")
     print(f"\nListo: {len(resultados) - errores} cambios escritos en Notion, {errores} con error.")
+    if len(resultados) > errores:
+        carga = registro.carga_de(resultados, hoy, a.reporte.name)
+        try:
+            if reg.lugar == "notion":
+                from hub.datos.notion_escritura import EscritorNotion
+
+                reg.escritor = EscritorNotion(token, reg.ds)
+            reg.agregar(carga)
+            print(f"Anotada en el registro de cargas como {carga.nombre()}.")
+        except Exception as e:  # noqa: BLE001
+            print(f"No se pudo anotar la carga en el registro: {explicar_error(e)} Anótala a mano.")
+            errores += 1
     return 1 if errores else 0
 
 

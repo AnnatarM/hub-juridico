@@ -28,6 +28,8 @@ ENTORNOS = {
     },
 }
 FUENTES = ENTORNOS["produccion"]
+# Base «Registro de cargas semanales» (la usa solo la carga semanal, no el buscador).
+REGISTRO_CARGAS = "43f9ebab-ae70-810a-8613-000b58593045"
 
 
 def fuentes(entorno: str) -> dict[str, str]:
@@ -80,6 +82,10 @@ class ClienteNotion:
             if not datos.get("has_more"):
                 break
             cursor = datos.get("next_cursor")
+
+    def tiene_contenido(self, page_id: str) -> bool:
+        """True si la página tiene algo escrito en su cuerpo (al menos un bloque)."""
+        return bool(self._peticion("GET", f"/blocks/{page_id}/children", params={"page_size": 1}).get("results"))
 
     def data_source(self, data_source_id: str) -> dict:
         """Esquema de una base: título y propiedades."""
