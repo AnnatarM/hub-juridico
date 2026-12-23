@@ -18,11 +18,12 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import streamlit as st
 
-from hub.datos import semanal
-from hub.datos.notion import ClienteNotion, explicar_error, fuentes
+from hub.datos import registro, semanal
+from hub.datos.notion import REGISTRO_CARGAS, ClienteNotion, explicar_error, fuentes
 from hub.ui.comun import _secreto, entorno_notion, fondo_aurora, pantalla_carga, sin_markdown, token_notion
 
 DS = fuentes(entorno_notion())["vigente"]
+DS_REGISTRO = _secreto("NOTION_REGISTRO_CARGAS") or REGISTRO_CARGAS
 COLUMNAS = {"Clave": st.column_config.TextColumn(width="small"),
             "Cliente": st.column_config.TextColumn(width="medium"),
             "Campo": st.column_config.TextColumn(width="small"),
@@ -87,9 +88,15 @@ if not reporte:
 def _leer_notion() -> None:
     cliente = ClienteNotion(token)
     esquema = cliente.data_source(DS).get("properties", {})
+    paginas = list(cliente.consultar(DS))
+    # Las páginas sin clave ni datos solo se eliminan si su cuerpo también está vacío.
+    con_cuerpo = {pid for pid in semanal.candidatas_vacias(paginas) if cliente.tiene_contenido(pid)}
+    reg, problema = registro.abrir(cliente, DS_REGISTRO)
     st.session_state["carga_notion"] = {
-        "paginas": list(cliente.consultar(DS)),
+        "paginas": paginas,
         "con_sucursal": any(" ".join(n.split()) == semanal.P["sucursal"] for n in esquema),
+        "con_cuerpo": con_cuerpo,
+        "registro": reg, "problema_registro": problema,
         "leido": time.time(),
     }
 
@@ -99,7 +106,7 @@ if st.session_state.pop("forzar_recarga", False):  # botón «Actualizar» de la
     st.session_state.pop("carga_resultado", None)
 if "carga_notion" not in st.session_state or st.session_state.get("carga_huella") != huella:
     st.session_state.pop("carga_resultado", None)
-    aviso = pantalla_carga("Leyendo Notion", ("Estatus Clientes Cobranza", "Comparando con el reporte"),
+    aviso = pantalla_carga("Leyendo Notion", ("Estatus Clientes Cobranza", "Registro de cargas", "Comparando con el reporte"),
                            f"{len(reporte):,} clientes en el reporte. Tarda unos segundos; todavía no se escribe nada.")
     try:
         _leer_notion()
@@ -111,8 +118,11 @@ if "carga_notion" not in st.session_state or st.session_state.get("carga_huella"
     st.session_state["carga_huella"] = huella
 
 notion = st.session_state["carga_notion"]
-plan = semanal.planear(notion["paginas"], reporte, fecha, con_sucursal=notion["con_sucursal"])
+plan = semanal.planear(notion["paginas"], reporte, fecha, con_sucursal=notion["con_sucursal"],
+                       con_cuerpo=notion["con_cuerpo"])
 grupos = semanal.por_caso(plan)
+res = semanal.resumen(plan)
+reg = notion["registro"]
 resultado = st.session_state.get("carga_resultado")
 
 # ---------------------------------------------------------------------------
@@ -147,21 +157,45 @@ if resultado:
         f"Carga aplicada el {resultado['cuando']:%d/%m/%Y %H:%M}: {hechos:,} cambios escritos en Notion"
         + (f", {fallas:,} con error (abajo dice cuáles)." if fallas else "."),
         icon=":material/task_alt:" if not fallas else ":material/warning:")
+    if resultado.get("registro_error"):
+        st.error("Los cambios sí se escribieron, pero no se pudo anotar la carga en el registro: "
+                 f"{resultado['registro_error']} Anótala a mano en «Registro de cargas semanales».",
+                 icon=":material/error:")
+    elif resultado.get("carga"):
+        st.caption(f"Anotada en el registro de cargas ({'Notion' if reg.lugar == 'notion' else 'esta computadora'}) "
+                   f"como {resultado['carga'].nombre()}.")
     st.subheader("Desglose de lo que se hizo")
 else:
     st.subheader("Desglose de lo que se haría")
     st.caption(f"{archivo.name} · {len(reporte):,} clientes en el reporte · fecha de carga {fecha:%d/%m/%Y}. "
                "Todavía no se ha escrito nada en Notion.")
 
+def _pesos(v: float) -> str:
+    return f"${v:,.2f}"
+
+
+if notion["problema_registro"]:
+    st.warning(notion["problema_registro"], icon=":material/history:")
+aviso_registro = None if resultado else registro.aviso(reg.cargas, fecha, registro.semana_de(archivo.name))
+if aviso_registro:
+    nivel, texto = aviso_registro
+    {"error": st.error, "warning": st.warning, "info": st.info}[nivel](texto, icon=":material/history:")
+
 with st.container(key="resumen"):
-    numeros = [("Nuevos", len(grupos.get("nuevo", []))),
-               ("Se actualizan", len(grupos.get("actualiza", [])) + len(grupos.get("volvio", []))),
-               ("Sin cambio", plan.sin_cambio),
-               ("Pasan a Expirados", len(grupos.get("expira", [])) + len(grupos.get("expira_sin_reporte", []))),
-               ("Se eliminan", len(grupos.get("eliminar", []))),
-               ("No se tocan", len(grupos.get("sin_clave", [])) + len(grupos.get("repetida", [])))]
+    st.markdown("**Pre-informe**" if not resultado else "**Informe de lo que se pidió**")
+    m1, m2 = st.columns(2)
+    m1.metric("Ingresado (liquidados)", _pesos(res.monto_liquidado),
+              help="Suma del Saldo de los Pagado/Resuelto que ya no vienen y pasan a «liquidado». Sin interés.")
+    m2.metric("Saldo de clientes nuevos", _pesos(res.monto_nuevos),
+              help="Suma del Saldo de los clientes que se agregan. Sin interés.")
+    numeros = [("Nuevos", res.nuevos), ("Se liquidan", res.liquidados), ("Pasan a Expirados", res.expiran),
+               ("Se actualizan", res.actualizados), ("Sin cambio", plan.sin_cambio),
+               ("Vacías a eliminar", res.vacias)]
     for col, (nombre, valor) in zip(st.columns(len(numeros)), numeros):
         col.metric(nombre, f"{valor:,}")
+    no_se_tocan = len(grupos.get("sin_clave", [])) + len(grupos.get("repetida", []))
+    if no_se_tocan:
+        st.caption(f"{no_se_tocan:,} registros sin clave con datos o con clave repetida no se tocan (abajo dice cuáles).")
 
 if not notion["con_sucursal"]:
     st.caption("La base todavía no tiene la propiedad «Sucursal»: ese dato del reporte no se carga.")
@@ -212,7 +246,9 @@ if not token_escritura:
 
 ok = st.checkbox(f"Revisé el desglose: escribir {total:,} cambios en Notion "
                  f"({len(plan.altas):,} altas, {len(plan.actualizaciones):,} actualizaciones, "
-                 f"{len(plan.eliminaciones):,} a la papelera).", key="carga_ok")
+                 f"{len(plan.eliminaciones):,} páginas vacías a la papelera).", key="carga_ok")
+if aviso_registro and aviso_registro[0] == "error":
+    ok = st.checkbox("Sé que esta semana ya se aplicó y quiero aplicarla otra vez.", key="carga_repetir") and ok
 if st.button("Aplicar carga", type="primary", icon=":material/cloud_upload:", disabled=not ok):
     from hub.datos.notion_escritura import EscritorNotion
 
@@ -225,6 +261,19 @@ if st.button("Aplicar carga", type="primary", icon=":material/cloud_upload:", di
         barra.empty()
         st.error(explicar_error(e), icon=":material/error:")
         st.stop()
-    st.session_state["carga_resultado"] = {"detalle": detalle, "cuando": datetime.now()}
+    cuando = datetime.now()
+    carga, registro_error = None, None
+    if any(not e for _, e in detalle):  # se anota solo si algo sí se escribió
+        carga = registro.carga_de(detalle, fecha, archivo.name, cuando)
+        try:
+            if reg.lugar == "notion":
+                reg.escritor = EscritorNotion(token_escritura, reg.ds)
+            reg.agregar(carga)
+            reg.cargas.append(carga)
+        except Exception as e:  # noqa: BLE001
+            registro_error = explicar_error(e)
+    st.session_state["carga_resultado"] = {"detalle": detalle, "cuando": cuando, "carga": carga,
+                                           "registro_error": registro_error}
     st.session_state.pop("carga_ok", None)
+    st.session_state.pop("carga_repetir", None)
     st.rerun()
