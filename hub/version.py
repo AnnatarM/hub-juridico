@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from datetime import date
 
-VERSION = "0.2.10"
+VERSION = "0.2.11"
 
 # Ventana de novedades (comun.novedades): la ve cada usuario al entrar, la primera vez después de
 # un despliegue. Antes de desplegar cambios visibles, reescribir NOVEDADES (solo lo más importante,

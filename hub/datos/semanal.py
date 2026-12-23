@@ -8,8 +8,11 @@ Reglas (reunión con Luis, 15 dic 2026):
    Prioridad Baja, Mes de Origen = mes de la carga, y número, nombre y deuda.
 2. Cliente que ya existe: solo se actualizan saldo, interés, saldo total, documentos y vencimiento.
    El Estado lo mueve Cobranza a mano y no se toca.
-3. Estado «Pagado/Resuelto» y ya no viene en el reporte: se elimina (va a la papelera de Notion).
+3. Estado «Pagado/Resuelto» y ya no viene en el reporte: Estatus morosidad «liquidado»; se conserva todo
+   lo demás, sobre todo el saldo (reunión antes de Navidad, 23 dic; antes se eliminaba). Un liquidado
+   no se vuelve a contar en las cargas siguientes, y si vuelve a salir en el reporte regresa a Vigente.
    Si ya no viene y NO está pagado, se queda sin modificar (Luis, 17 dic), salvo que cumpla 6 meses.
+   Las páginas sin clave y vacías (sin datos ni contenido) se mandan a la papelera (23 dic).
 4. Prioridad por mes desde el Mes de Origen de Mora (mes 1 = mes en que el saldo entró a la base):
    meses 1-2 Baja, 3-4 Media, 5-6 Alta.
 5. Pasado el mes 6: Estatus morosidad «Expirados» (después pasará a cartera jurídica; esa base
@@ -41,7 +44,7 @@ MESES_VIGENCIA = 6  # del mes 7 en adelante: Expirados
 
 PAGADO = "Pagado/Resuelto"
 ESTADO_NUEVO = "Cliente"
-VIGENTE, EXPIRADO = "Vigente", "Expirados"
+VIGENTE, EXPIRADO, LIQUIDADO = "Vigente", "Expirados", "liquidado"
 
 MESES = ["Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio", "Julio", "Agosto",
          "Septiembre", "Octubre", "Noviembre", "Diciembre"]
@@ -218,6 +221,7 @@ class Cambio:
     # Caso de la regla, para el desglose: nuevo, actualiza, volvio, expira, expira_sin_reporte,
     # eliminar, sin_clave, repetida.
     caso: str = ""
+    saldo: float = 0.0  # para el pre-informe: saldo de los nuevos y de los que se liquidan
 
 
 @dataclass
@@ -267,14 +271,49 @@ def _origen(p: dict, pagina: dict) -> tuple[tuple[int, int] | None, bool]:
     return (creado.year, creado.month), True
 
 
-def planear(paginas: list[dict], reporte: list[FilaReporte], hoy: date, con_sucursal: bool = False) -> Plan:
-    """Compara Notion contra el reporte y arma la lista de cambios. No escribe nada."""
+# Propiedades que cuentan como «datos» de una página (los select/status no: Notion les pone valor por omisión).
+_TIPOS_CON_DATO = {"title", "rich_text", "number", "date", "relation", "files", "people", "url", "email",
+                   "phone_number", "checkbox"}
+
+
+def sin_datos(pagina: dict) -> bool:
+    """True si la página no tiene clave ni ningún dato capturado en sus propiedades (no revisa el cuerpo)."""
+    for prop in pagina.get("properties", {}).values():
+        tipo = prop.get("type")
+        if tipo not in _TIPOS_CON_DATO:
+            continue
+        v = prop.get(tipo)
+        if tipo in ("title", "rich_text") and "".join(t.get("plain_text", "") for t in v or []).strip():
+            return False
+        if tipo == "checkbox" and v:
+            return False
+        if tipo not in ("title", "rich_text", "checkbox") and v not in (None, [], {}, ""):
+            return False
+    return True
+
+
+def candidatas_vacias(paginas: list[dict]) -> list[str]:
+    """Ids de las páginas sin clave ni datos: hay que revisar su cuerpo antes de darlas por vacías."""
+    return [pg["id"] for pg in paginas if not normalizar_clave(propiedades(pg).get(P["clave"])) and sin_datos(pg)]
+
+
+def planear(paginas: list[dict], reporte: list[FilaReporte], hoy: date, con_sucursal: bool = False,
+            con_cuerpo: set[str] | None = None) -> Plan:
+    """Compara Notion contra el reporte y arma la lista de cambios. No escribe nada.
+
+    `con_cuerpo`: ids (de candidatas_vacias) que sí tienen contenido en el cuerpo. Si es None no se
+    revisó el cuerpo y ninguna página sin clave se elimina.
+    """
     plan = Plan(fecha=hoy)
     por_clave: dict[str, list[tuple[dict, dict]]] = {}
     for pg in paginas:
         p = propiedades(pg)
         clave = normalizar_clave(p.get(P["clave"]))
         if not clave:
+            if con_cuerpo is not None and pg["id"] not in con_cuerpo and sin_datos(pg):
+                plan.eliminaciones.append(Cambio("eliminar", "", "", page_id=pg["id"], url=pg.get("url"),
+                                                 nota="Sin clave, sin datos y sin contenido", caso="vacia"))
+                continue
             plan.revisar.append(Cambio("revisar", "", p.get(P["cliente"]) or "", page_id=pg["id"],
                                        url=pg.get("url"), nota="Sin clave en Título: no se puede comparar.",
                                        caso="sin_clave"))
@@ -294,7 +333,8 @@ def planear(paginas: list[dict], reporte: list[FilaReporte], hoy: date, con_sucu
                        P["estado"]: ESTADO_NUEVO, P["prioridad"]: prioridad(1, f.vencimiento, hoy),
                        P["morosidad"]: VIGENTE, P["fecha_morosidad"]: hoy.isoformat(),
                        P["origen"]: nombre_mes(hoy)}
-            plan.altas.append(Cambio("alta", f.clave, f.cliente, valores, nota="Cliente nuevo", caso="nuevo"))
+            plan.altas.append(Cambio("alta", f.clave, f.cliente, valores, nota="Cliente nuevo", caso="nuevo",
+                                     saldo=f.saldo))
             continue
 
         pg, p = existentes[0]
@@ -336,8 +376,15 @@ def planear(paginas: list[dict], reporte: list[FilaReporte], hoy: date, con_sucu
         for pg, p in existentes:
             cliente = p.get(P["cliente"]) or ""
             if p.get(P["estado"]) == PAGADO:
-                plan.eliminaciones.append(Cambio("eliminar", clave, cliente, page_id=pg["id"], url=pg.get("url"),
-                                                 nota="Pagado/Resuelto y ya no viene en el reporte", caso="eliminar"))
+                # Reunión antes de Navidad (23 dic): ya no se elimina; pasa a «liquidado» y conserva el saldo.
+                # Si ya estaba liquidado no se toca (no se vuelve a contar en el pre-informe).
+                if p.get(P["morosidad"]) != LIQUIDADO:
+                    plan.actualizaciones.append(Cambio(
+                        "actualizar", clave, cliente,
+                        {P["morosidad"]: LIQUIDADO, P["fecha_morosidad"]: hoy.isoformat()},
+                        {P["morosidad"]: p.get(P["morosidad"]), P["fecha_morosidad"]: p.get(P["fecha_morosidad"])},
+                        pg["id"], pg.get("url"), "Pagado/Resuelto y ya no viene en el reporte", "liquida",
+                        float(p.get(P["saldo"]) or 0)))
             elif p.get(P["morosidad"]) == VIGENTE:
                 # Luis (17 dic): si ya no viene y no está pagado, se queda como está. Solo cambia
                 # cuando cumple los 6 meses: pasa a Expirados (sin escribir ningún otro dato).
@@ -364,11 +411,36 @@ CASOS = {
                "(después van a cartera jurídica)."),
     "expira_sin_reporte": ("Cumplen 6 meses y ya no vienen", "Ya no vienen en el reporte y no están pagados: "
                            "no se modifica nada, salvo que pasan a «Expirados» al cumplir 6 meses."),
-    "eliminar": ("Pagado/Resuelto que se eliminan", "Están en Pagado/Resuelto y ya no vienen en el reporte: "
-                 "se mandan a la papelera de Notion (se pueden restaurar unos 30 días)."),
-    "sin_clave": ("Registros sin clave", "No tienen clave en Título: no se pueden comparar y no se tocan."),
+    "liquida": ("Pagado/Resuelto que se liquidan", "Están en Pagado/Resuelto y ya no vienen en el reporte: su "
+                "Estatus morosidad pasa a «liquidado» y se conserva todo lo demás, sobre todo el saldo. Los que ya "
+                "estaban liquidados no se vuelven a contar."),
+    "vacia": ("Páginas vacías que se eliminan", "No tienen clave, ningún dato ni contenido: se mandan a la "
+              "papelera de Notion (se pueden restaurar unos 30 días)."),
+    "sin_clave": ("Registros sin clave con datos", "No tienen clave en Título pero sí algún dato o contenido: "
+                  "no se pueden comparar y no se tocan."),
     "repetida": ("Claves repetidas", "La clave está más de una vez en Notion: no se tocan hasta que se corrija."),
 }
+
+
+@dataclass
+class Resumen:
+    """Pre-informe: montos sobre el campo Saldo (sin interés ni saldo total), como se pidió el 23 dic."""
+    nuevos: int
+    monto_nuevos: float
+    liquidados: int
+    monto_liquidado: float
+    expiran: int
+    actualizados: int
+    vacias: int
+
+
+def resumen(plan: Plan) -> Resumen:
+    g = por_caso(plan)
+    n = lambda *casos: sum(len(g.get(c, [])) for c in casos)  # noqa: E731
+    return Resumen(
+        nuevos=n("nuevo"), monto_nuevos=round(sum(c.saldo for c in g.get("nuevo", [])), 2),
+        liquidados=n("liquida"), monto_liquidado=round(sum(c.saldo for c in g.get("liquida", [])), 2),
+        expiran=n("expira", "expira_sin_reporte"), actualizados=n("actualiza", "volvio"), vacias=n("vacia"))
 
 
 def por_caso(plan: Plan) -> dict[str, list[Cambio]]:
@@ -431,7 +503,7 @@ def formato(propiedad: str, v) -> str:
 def renglones(c: Cambio, omitir: tuple = ()) -> list[tuple[str, str, str]]:
     """Un (campo, antes, ahora) por cada propiedad que cambia, ya con formato. En un alta, antes = «—»."""
     if c.accion == "eliminar":
-        return [("Registro", "Pagado/Resuelto", "A la papelera de Notion")]
+        return [("Página", "Vacía", "A la papelera de Notion")]
     if c.accion == "revisar":
         return [("Registro", "—", "No se toca")]
     if c.antes:
