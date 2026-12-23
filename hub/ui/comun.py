@@ -32,7 +32,9 @@ def _secreto(clave: str) -> str:
     if os.environ.get(clave, "").strip():
         return os.environ[clave].strip()
     try:
-        return (st.secrets.get(clave) or "").strip()
+        # str(): en secrets.toml un valor sin comillas (CARGA_SEMANAL = true) llega como bool, no como texto.
+        valor = st.secrets.get(clave)
+        return "" if valor is None else str(valor).strip()
     except Exception:  # no existe secrets.toml
         return ""
 

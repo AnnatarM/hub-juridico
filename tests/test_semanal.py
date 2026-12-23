@@ -220,3 +220,14 @@ def test_vista_carga_solo_con_bandera(monkeypatch):
     valores.clear()
     valores["NOTION_TOKEN_ESCRITURA"] = "ntn_x"
     assert comun.carga_semanal_activa()
+
+
+@pytest.mark.parametrize("valor", [True, "true", 1])
+def test_bandera_sin_comillas_en_secrets(monkeypatch, valor):
+    """CARGA_SEMANAL = true (sin comillas) llega como bool desde secrets.toml y debe contar."""
+    from hub.ui import comun
+
+    monkeypatch.delenv("CARGA_SEMANAL", raising=False)
+    monkeypatch.delenv("NOTION_TOKEN_ESCRITURA", raising=False)
+    monkeypatch.setattr(comun.st, "secrets", {"CARGA_SEMANAL": valor})
+    assert comun.carga_semanal_activa()
