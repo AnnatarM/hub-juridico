@@ -25,7 +25,10 @@ from hub.ui.comun import _secreto, entorno_notion, fondo_aurora, sin_markdown, t
 DS = fuentes(entorno_notion())["vigente"]
 COLUMNAS = {"Clave": st.column_config.TextColumn(width="small"),
             "Cliente": st.column_config.TextColumn(width="medium"),
-            "Cambios": st.column_config.TextColumn(width="large"),
+            "Campo": st.column_config.TextColumn(width="small"),
+            "Antes": st.column_config.TextColumn(width="small"),
+            "Ahora": st.column_config.TextColumn(width="small"),
+            "Nota": st.column_config.TextColumn(width="medium"),
             "Notion": st.column_config.LinkColumn(display_text="Abrir", width="small")}
 
 with st.container(key="hero"):
@@ -111,17 +114,18 @@ resultado = st.session_state.get("carga_resultado")
 # ---------------------------------------------------------------------------
 
 
-def _fila(c: semanal.Cambio, error: str | None = None) -> dict:
-    fila = {"Resultado": (f"Error: {error}" if error else "Hecho")} if resultado is not None else {}
-    if c.accion == "eliminar":
-        cambios = "A la papelera de Notion"
-    elif c.accion == "alta":  # clave y nombre ya van en sus columnas
-        cambios = "; ".join(f"{k}: {v}" for k, v in c.valores.items()
-                            if v not in (None, "") and k not in (semanal.P["clave"], semanal.P["cliente"]))
-    else:
-        cambios = semanal.detalle(c)
-    return fila | {"Clave": c.clave, "Cliente": c.cliente, "Cambios": cambios, "Nota": c.nota,
-                   "Notion": c.url or None}
+def _filas(c: semanal.Cambio, error: str | None = None) -> list[dict]:
+    """Un renglón por cada cambio del cliente; clave, cliente, nota y enlace solo en el primero."""
+    salida = []
+    for i, (campo, antes, ahora) in enumerate(semanal.renglones(c, omitir=(semanal.P["clave"], semanal.P["cliente"]))):
+        fila = {}
+        if resultado is not None:
+            fila["Resultado"] = ("Error: " + error if error else "Hecho") if i == 0 else ""
+        primero = i == 0
+        salida.append(fila | {"Clave": c.clave if primero else "", "Cliente": c.cliente if primero else "",
+                              "Campo": campo, "Antes": antes, "Ahora": ahora,
+                              "Nota": c.nota if primero else "", "Notion": (c.url or None) if primero else None})
+    return salida
 
 
 def _llave(c: semanal.Cambio) -> tuple:
@@ -162,11 +166,13 @@ for caso, cambios in grupos.items():
     etiqueta = f"{titulo} · {len(cambios):,}" + (f" · {con_error} con error" if con_error else "")
     with st.expander(etiqueta, expanded=bool(con_error)):
         st.caption(regla)
-        tabla = pd.DataFrame([_fila(c, errores.get(_llave(c))) for c in cambios])
+        tabla = pd.DataFrame([f for c in cambios for f in _filas(c, errores.get(_llave(c)))])
         if tabla["Notion"].isna().all():  # altas: todavía no tienen página en Notion
             tabla = tabla.drop(columns="Notion")
-        st.dataframe(tabla, hide_index=True,
-                     column_config=COLUMNAS, width="stretch", height=min(36 * len(cambios) + 38, 420))
+        if not tabla["Nota"].astype(bool).any():
+            tabla = tabla.drop(columns="Nota")
+        st.dataframe(tabla, hide_index=True, column_config=COLUMNAS, width="stretch", placeholder="",
+                     height=min(35 * len(tabla) + 38, 560))
 
 excel = io.BytesIO()
 semanal.tabla(plan).to_excel(excel, index=False)
