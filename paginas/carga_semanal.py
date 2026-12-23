@@ -246,7 +246,8 @@ if not token_escritura:
 
 ok = st.checkbox(f"Revisé el desglose: escribir {total:,} cambios en Notion "
                  f"({len(plan.altas):,} altas, {len(plan.actualizaciones):,} actualizaciones, "
-                 f"{len(plan.eliminaciones):,} páginas vacías a la papelera).", key="carga_ok")
+                 f"{len(plan.eliminaciones):,} {'página vacía' if len(plan.eliminaciones) == 1 else 'páginas vacías'} "
+                 "a la papelera).", key="carga_ok")
 if aviso_registro and aviso_registro[0] == "error":
     ok = st.checkbox("Sé que esta semana ya se aplicó y quiero aplicarla otra vez.", key="carga_repetir") and ok
 if st.button("Aplicar carga", type="primary", icon=":material/cloud_upload:", disabled=not ok):

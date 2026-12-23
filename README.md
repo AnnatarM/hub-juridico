@@ -68,12 +68,23 @@ Cloud Run de las sucursales no se pone ninguna de las dos: la pestaña no aparec
 |---|---|
 | Clave nueva | La agrega: Estado «Cliente», Prioridad Baja, Mes de Origen = mes de la carga, Vigente |
 | Clave que ya existe | Actualiza Saldo, Interés, Saldo Total, Documentos y Vencimiento; recalcula Prioridad y Estatus morosidad. **No toca el Estado** |
-| Pagado/Resuelto que ya no viene | Lo manda a la papelera de Notion |
+| Pagado/Resuelto que ya no viene | Estatus morosidad «liquidado»; conserva todo lo demás (sobre todo el Saldo). Su Saldo se suma como «Ingresado» en el pre-informe |
+| liquidado que vuelve a salir | Regresa a Vigente |
+| Página sin clave, sin datos y con el cuerpo vacío | A la papelera de Notion. Sin clave pero con datos: no se toca |
 | Pagado/Resuelto que vuelve a salir | Regresa su Estado a «Cliente» (regla escrita en la propiedad Estado) |
 | Vigente que ya no viene y no está pagado | No lo toca. Solo si ya pasó el mes 6 cambia su Estatus morosidad a «Expirados» |
 | Mes 7 o más desde el Mes de Origen | Estatus morosidad «Expirados» |
 
 `--fecha AAAA-MM-DD` cambia la fecha de la carga (para repetir una semana pasada).
+
+**Pre-informe:** antes de aplicar se ve la suma del Saldo (sin interés) de los que se liquidan
+(ingresado) y de los clientes nuevos, más los conteos.
+
+**Registro de cargas:** cada carga aplicada se anota en la base de Notion «Registro de cargas semanales»
+(`NOTION_REGISTRO_CARGAS`; las dos integraciones deben estar conectadas a ella). Antes de aplicar, la
+app avisa si esa semana ya se aplicó o si se saltaron semanas, para no inflar los informes. Si no puede
+leer la base, usa `registro_cargas.json` en la carpeta de la app y lo dice. En el script, `--repetir`
+aplica una semana que ya está en el registro.
 
 ## Desplegar en Cloud Run
 
