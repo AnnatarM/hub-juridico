@@ -20,7 +20,7 @@ import streamlit as st
 
 from hub.datos import semanal
 from hub.datos.notion import ClienteNotion, explicar_error, fuentes
-from hub.ui.comun import _secreto, entorno_notion, fondo_aurora, sin_markdown, token_notion
+from hub.ui.comun import _secreto, entorno_notion, fondo_aurora, pantalla_carga, sin_markdown, token_notion
 
 DS = fuentes(entorno_notion())["vigente"]
 COLUMNAS = {"Clave": st.column_config.TextColumn(width="small"),
@@ -94,14 +94,20 @@ def _leer_notion() -> None:
     }
 
 
+if st.session_state.pop("forzar_recarga", False):  # botón «Actualizar» de la barra: vuelve a leer Notion
+    st.session_state.pop("carga_notion", None)
+    st.session_state.pop("carga_resultado", None)
 if "carga_notion" not in st.session_state or st.session_state.get("carga_huella") != huella:
     st.session_state.pop("carga_resultado", None)
-    with st.spinner("Leyendo Estatus Clientes Cobranza en Notion…"):
-        try:
-            _leer_notion()
-        except Exception as e:  # noqa: BLE001
-            st.error(explicar_error(e), icon=":material/error:")
-            st.stop()
+    aviso = pantalla_carga("Leyendo Notion", ("Estatus Clientes Cobranza", "Comparando con el reporte"),
+                           f"{len(reporte):,} clientes en el reporte. Tarda unos segundos; todavía no se escribe nada.")
+    try:
+        _leer_notion()
+    except Exception as e:  # noqa: BLE001
+        aviso.empty()
+        st.error(explicar_error(e), icon=":material/error:")
+        st.stop()
+    aviso.empty()
     st.session_state["carga_huella"] = huella
 
 notion = st.session_state["carga_notion"]
