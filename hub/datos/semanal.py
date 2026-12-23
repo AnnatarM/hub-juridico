@@ -215,6 +215,9 @@ class Cambio:
     page_id: str | None = None
     url: str | None = None
     nota: str = ""
+    # Caso de la regla, para el desglose: nuevo, actualiza, volvio, expira, expira_sin_reporte,
+    # eliminar, sin_clave, repetida.
+    caso: str = ""
 
 
 @dataclass
@@ -273,7 +276,8 @@ def planear(paginas: list[dict], reporte: list[FilaReporte], hoy: date, con_sucu
         clave = normalizar_clave(p.get(P["clave"]))
         if not clave:
             plan.revisar.append(Cambio("revisar", "", p.get(P["cliente"]) or "", page_id=pg["id"],
-                                       url=pg.get("url"), nota="Sin clave en Título: no se puede comparar."))
+                                       url=pg.get("url"), nota="Sin clave en Título: no se puede comparar.",
+                                       caso="sin_clave"))
             continue
         por_clave.setdefault(clave, []).append((pg, p))
 
@@ -283,14 +287,14 @@ def planear(paginas: list[dict], reporte: list[FilaReporte], hoy: date, con_sucu
         existentes = por_clave.get(f.clave, [])
         if len(existentes) > 1:
             plan.revisar.append(Cambio("revisar", f.clave, f.cliente,
-                                       nota=f"La clave está {len(existentes)} veces en Notion: no se tocó."))
+                                       nota=f"La clave está {len(existentes)} veces en Notion: no se tocó.", caso="repetida"))
             continue
         if not existentes:
             valores = {P["clave"]: f.clave, P["cliente"]: f.cliente, **_deuda(f, con_sucursal),
                        P["estado"]: ESTADO_NUEVO, P["prioridad"]: prioridad(1, f.vencimiento, hoy),
                        P["morosidad"]: VIGENTE, P["fecha_morosidad"]: hoy.isoformat(),
                        P["origen"]: nombre_mes(hoy)}
-            plan.altas.append(Cambio("alta", f.clave, f.cliente, valores, nota="Cliente nuevo"))
+            plan.altas.append(Cambio("alta", f.clave, f.cliente, valores, nota="Cliente nuevo", caso="nuevo"))
             continue
 
         pg, p = existentes[0]
@@ -323,7 +327,8 @@ def planear(paginas: list[dict], reporte: list[FilaReporte], hoy: date, con_sucu
             continue
         plan.actualizaciones.append(Cambio(
             "actualizar", f.clave, p.get(P["cliente"]) or f.cliente, cambian,
-            {k: p.get(k) for k in cambian}, pg["id"], pg.get("url"), "; ".join(notas)))
+            {k: p.get(k) for k in cambian}, pg["id"], pg.get("url"), "; ".join(notas),
+            "volvio" if P["estado"] in cambian else "expira" if cambian.get(P["morosidad"]) == EXPIRADO else "actualiza"))
 
     for clave, existentes in por_clave.items():
         if clave in en_reporte:
@@ -332,7 +337,7 @@ def planear(paginas: list[dict], reporte: list[FilaReporte], hoy: date, con_sucu
             cliente = p.get(P["cliente"]) or ""
             if p.get(P["estado"]) == PAGADO:
                 plan.eliminaciones.append(Cambio("eliminar", clave, cliente, page_id=pg["id"], url=pg.get("url"),
-                                                 nota="Pagado/Resuelto y ya no viene en el reporte"))
+                                                 nota="Pagado/Resuelto y ya no viene en el reporte", caso="eliminar"))
             elif p.get(P["morosidad"]) == VIGENTE:
                 # Luis (17 dic): si ya no viene y no está pagado, se queda como está. Solo cambia
                 # cuando cumple los 6 meses: pasa a Expirados (sin escribir ningún otro dato).
@@ -342,16 +347,74 @@ def planear(paginas: list[dict], reporte: list[FilaReporte], hoy: date, con_sucu
                         "actualizar", clave, cliente,
                         {P["morosidad"]: EXPIRADO, P["fecha_morosidad"]: hoy.isoformat()},
                         {P["morosidad"]: VIGENTE, P["fecha_morosidad"]: p.get(P["fecha_morosidad"])},
-                        pg["id"], pg.get("url"), f"Mes {mes}: expirado, va a cartera jurídica (ya no viene en el reporte)"))
+                        pg["id"], pg.get("url"), f"Mes {mes}: expirado, va a cartera jurídica (ya no viene en el reporte)",
+                        "expira_sin_reporte"))
     return plan
+
+
+# Para el desglose (pantalla y Excel): caso -> (título, qué dice la regla). En este orden.
+CASOS = {
+    "nuevo": ("Clientes nuevos", "No estaban en Notion: se agregan con Estado «Cliente», Prioridad Baja, "
+              "Mes de Origen = mes de la carga y Estatus morosidad «Vigente»."),
+    "actualiza": ("Clientes que ya existían", "Solo se actualizan saldo, interés, saldo total, documentos y "
+                  "vencimiento, y se recalcula la prioridad por el Mes de Origen. El Estado no se toca."),
+    "volvio": ("Pagado/Resuelto que volvieron a salir", "Estaban en Pagado/Resuelto y vienen otra vez en el "
+               "reporte: se actualiza su deuda y su Estado regresa a «Cliente»."),
+    "expira": ("Cumplen 6 meses", "Pasaron del mes 6 desde su Mes de Origen: Estatus morosidad «Expirados» "
+               "(después van a cartera jurídica)."),
+    "expira_sin_reporte": ("Cumplen 6 meses y ya no vienen", "Ya no vienen en el reporte y no están pagados: "
+                           "no se modifica nada, salvo que pasan a «Expirados» al cumplir 6 meses."),
+    "eliminar": ("Pagado/Resuelto que se eliminan", "Están en Pagado/Resuelto y ya no vienen en el reporte: "
+                 "se mandan a la papelera de Notion (se pueden restaurar unos 30 días)."),
+    "sin_clave": ("Registros sin clave", "No tienen clave en Título: no se pueden comparar y no se tocan."),
+    "repetida": ("Claves repetidas", "La clave está más de una vez en Notion: no se tocan hasta que se corrija."),
+}
+
+
+def por_caso(plan: Plan) -> dict[str, list[Cambio]]:
+    """Cambios agrupados por caso, en el orden de CASOS (solo los casos con algo)."""
+    grupos = {c: [] for c in CASOS}
+    for c in plan.todos():
+        grupos.setdefault(c.caso, []).append(c)
+    return {k: v for k, v in grupos.items() if v}
+
+
+def aplicar(plan: Plan, escritor, avance=None) -> list[tuple[Cambio, str | None]]:
+    """Escribe en Notion las altas, actualizaciones y eliminaciones del plan.
+
+    `escritor` es un notion_escritura.EscritorNotion. `avance(hechos, total)` es opcional (barra de
+    progreso). Devuelve (cambio, error o None) por cada uno; un error no detiene los demás.
+    """
+    from .notion import explicar_error
+
+    pendientes = plan.altas + plan.actualizaciones + plan.eliminaciones
+    resultados = []
+    for i, c in enumerate(pendientes, 1):
+        try:
+            if c.accion == "alta":
+                escritor.crear(c.valores)
+            elif c.accion == "actualizar":
+                escritor.actualizar(c.page_id, c.valores)
+            elif c.accion == "eliminar":
+                escritor.eliminar(c.page_id)
+            resultados.append((c, None))
+        except Exception as e:  # noqa: BLE001
+            resultados.append((c, explicar_error(e, detalle_tecnico=True)))
+        if avance:
+            avance(i, len(pendientes))
+    return resultados
+
+
+def detalle(c: Cambio) -> str:
+    """'Saldo: 100 → 500; Prioridad: Baja → Media' (o solo los valores, en un alta)."""
+    if c.antes:
+        return "; ".join(f"{k}: {c.antes.get(k) if c.antes.get(k) not in (None, '') else '—'} → {v}"
+                         for k, v in c.valores.items())
+    return "; ".join(f"{k}: {v}" for k, v in c.valores.items() if v not in (None, ""))
 
 
 def tabla(plan: Plan) -> pd.DataFrame:
     """El plan como tabla (para revisar en Excel antes de aplicar)."""
-    filas = []
-    for c in plan.todos():
-        detalle = "; ".join(f"{k}: {c.antes.get(k, '') if c.antes else ''} → {v}" if c.antes else f"{k}: {v}"
-                            for k, v in c.valores.items())
-        filas.append({"Acción": c.accion, "Clave": c.clave, "Cliente": c.cliente, "Cambios": detalle,
-                      "Nota": c.nota, "Notion": c.url or ""})
-    return pd.DataFrame(filas, columns=["Acción", "Clave", "Cliente", "Cambios", "Nota", "Notion"])
+    filas = [{"Acción": c.accion, "Caso": CASOS.get(c.caso, (c.caso,))[0], "Clave": c.clave, "Cliente": c.cliente,
+              "Cambios": detalle(c), "Nota": c.nota, "Notion": c.url or ""} for c in plan.todos()]
+    return pd.DataFrame(filas, columns=["Acción", "Caso", "Clave", "Cliente", "Cambios", "Nota", "Notion"])

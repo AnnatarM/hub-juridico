@@ -96,20 +96,13 @@ def main(argv: list[str] | None = None) -> int:
         print("\nPrueba en seco: no se escribió nada. Revisa el detalle y corre de nuevo con --aplicar.")
         return 0
 
+    resultados = semanal.aplicar(plan, cliente)
     errores = 0
-    for c in plan.altas + plan.actualizaciones + plan.eliminaciones:
-        try:
-            if c.accion == "alta":
-                cliente.crear(c.valores)
-            elif c.accion == "actualizar":
-                cliente.actualizar(c.page_id, c.valores)
-            elif c.accion == "eliminar":
-                cliente.eliminar(c.page_id)
-        except Exception as e:  # noqa: BLE001
+    for c, error in resultados:
+        if error:
             errores += 1
-            print(f"  ✗ {c.accion} {c.clave} {c.cliente}: {explicar_error(e, detalle_tecnico=True)}")
-    hechos = len(plan.altas) + len(plan.actualizaciones) + len(plan.eliminaciones) - errores
-    print(f"\nListo: {hechos} cambios escritos en Notion, {errores} con error.")
+            print(f"  ✗ {c.accion} {c.clave} {c.cliente}: {error}")
+    print(f"\nListo: {len(resultados) - errores} cambios escritos en Notion, {errores} con error.")
     return 1 if errores else 0
 
 

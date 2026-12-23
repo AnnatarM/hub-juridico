@@ -1,0 +1,218 @@
+"""Carga semanal: subir el reporte de antigüedad de saldos y pasarlo a «Estatus Clientes Cobranza».
+
+Pasos: 1) subir el Excel, 2) ver el desglose de lo que se haría según las reglas de cada caso
+(hub/datos/semanal.py) sin escribir nada, 3) confirmar y aplicar, 4) ver el desglose de lo que se hizo.
+
+Solo sale en la barra si CARGA_SEMANAL = true o hay NOTION_TOKEN_ESCRITURA (en la computadora de quien
+hace la carga; nunca en el Cloud Run de las sucursales). Aplicar necesita NOTION_TOKEN_ESCRITURA.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import time
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+import streamlit as st
+
+from hub.datos import semanal
+from hub.datos.notion import ClienteNotion, explicar_error, fuentes
+from hub.ui.comun import _secreto, entorno_notion, fondo_aurora, sin_markdown, token_notion
+
+DS = fuentes(entorno_notion())["vigente"]
+COLUMNAS = {"Clave": st.column_config.TextColumn(width="small"),
+            "Cliente": st.column_config.TextColumn(width="medium"),
+            "Cambios": st.column_config.TextColumn(width="large"),
+            "Notion": st.column_config.LinkColumn(display_text="Abrir", width="small")}
+
+with st.container(key="hero"):
+    fondo_aurora()
+    st.title("Carga semanal")
+    st.caption("Sube el reporte de antigüedad de saldos (hoja Vencidos). Primero verás qué se haría con cada "
+               "cliente; en Notion no se escribe nada hasta que confirmes.")
+
+with st.expander("Reglas de la carga (reunión con Luis, dic 2026)", icon=":material/rule:"):
+    st.markdown("\n".join(f"- **{t}:** {r}" for t, r in semanal.CASOS.values()))
+    st.markdown("- **Prioridad:** por mes desde el Mes de Origen de Mora: meses 1 y 2 Baja, 3 y 4 Media, 5 y 6 Alta.")
+
+token = token_notion()
+token_escritura = _secreto("NOTION_TOKEN_ESCRITURA")
+if not token:
+    st.warning("Falta NOTION_TOKEN en .streamlit/secrets.toml: sin él no se puede comparar contra Notion.",
+               icon=":material/key_off:")
+    st.stop()
+
+# ---------------------------------------------------------------------------
+# 1) Archivo
+# ---------------------------------------------------------------------------
+
+c1, c2 = st.columns([3, 1], vertical_alignment="bottom")
+archivo = c1.file_uploader("Reporte de la semana", type=["xlsx"], key="carga_archivo",
+                           help="Reporte_AntigSaldos_CxC SEM NN-vencidos-limpio.xlsx")
+hoy_mx = datetime.now(ZoneInfo("America/Mexico_City")).date()
+fecha = c2.date_input("Fecha de la carga", value=hoy_mx, format="DD/MM/YYYY", key="carga_fecha",
+                      help="Con esta fecha se cuentan los meses desde el Mes de Origen.")
+
+if archivo is None:
+    st.session_state.pop("carga_resultado", None)
+    st.info("Sube el Excel para ver el desglose.", icon=":material/upload_file:")
+    st.stop()
+
+contenido = archivo.getvalue()
+huella = hashlib.sha256(contenido).hexdigest()[:16]
+
+
+@st.cache_data(show_spinner=False, max_entries=4)
+def _leer_reporte(huella: str, _contenido: bytes) -> list[semanal.FilaReporte]:
+    return semanal.leer_reporte(io.BytesIO(_contenido))
+
+
+try:
+    reporte = _leer_reporte(huella, contenido)
+except Exception as e:  # noqa: BLE001
+    st.error(f"No se pudo leer el Excel: {sin_markdown(e)}", icon=":material/error:")
+    st.stop()
+if not reporte:
+    st.warning("El reporte no trae clientes.", icon=":material/warning:")
+    st.stop()
+
+
+# Notion se lee una vez por archivo (tarda unos segundos) y se guarda en la sesión.
+def _leer_notion() -> None:
+    cliente = ClienteNotion(token)
+    esquema = cliente.data_source(DS).get("properties", {})
+    st.session_state["carga_notion"] = {
+        "paginas": list(cliente.consultar(DS)),
+        "con_sucursal": any(" ".join(n.split()) == semanal.P["sucursal"] for n in esquema),
+        "leido": time.time(),
+    }
+
+
+if "carga_notion" not in st.session_state or st.session_state.get("carga_huella") != huella:
+    st.session_state.pop("carga_resultado", None)
+    with st.spinner("Leyendo Estatus Clientes Cobranza en Notion…"):
+        try:
+            _leer_notion()
+        except Exception as e:  # noqa: BLE001
+            st.error(explicar_error(e), icon=":material/error:")
+            st.stop()
+    st.session_state["carga_huella"] = huella
+
+notion = st.session_state["carga_notion"]
+plan = semanal.planear(notion["paginas"], reporte, fecha, con_sucursal=notion["con_sucursal"])
+grupos = semanal.por_caso(plan)
+resultado = st.session_state.get("carga_resultado")
+
+# ---------------------------------------------------------------------------
+# 2) Desglose
+# ---------------------------------------------------------------------------
+
+
+def _fila(c: semanal.Cambio, error: str | None = None) -> dict:
+    fila = {"Resultado": (f"Error: {error}" if error else "Hecho")} if resultado is not None else {}
+    if c.accion == "eliminar":
+        cambios = "A la papelera de Notion"
+    elif c.accion == "alta":  # clave y nombre ya van en sus columnas
+        cambios = "; ".join(f"{k}: {v}" for k, v in c.valores.items()
+                            if v not in (None, "") and k not in (semanal.P["clave"], semanal.P["cliente"]))
+    else:
+        cambios = semanal.detalle(c)
+    return fila | {"Clave": c.clave, "Cliente": c.cliente, "Cambios": cambios, "Nota": c.nota,
+                   "Notion": c.url or None}
+
+
+def _llave(c: semanal.Cambio) -> tuple:
+    return (c.accion, c.clave, c.page_id)
+
+
+errores = {_llave(c): e for c, e in resultado["detalle"]} if resultado else {}
+
+if resultado:
+    hechos = sum(1 for _, e in resultado["detalle"] if not e)
+    fallas = len(resultado["detalle"]) - hechos
+    (st.success if not fallas else st.warning)(
+        f"Carga aplicada el {resultado['cuando']:%d/%m/%Y %H:%M}: {hechos:,} cambios escritos en Notion"
+        + (f", {fallas:,} con error (abajo dice cuáles)." if fallas else "."),
+        icon=":material/task_alt:" if not fallas else ":material/warning:")
+    st.subheader("Desglose de lo que se hizo")
+else:
+    st.subheader("Desglose de lo que se haría")
+    st.caption(f"{archivo.name} · {len(reporte):,} clientes en el reporte · fecha de carga {fecha:%d/%m/%Y}. "
+               "Todavía no se ha escrito nada en Notion.")
+
+with st.container(key="resumen"):
+    numeros = [("Nuevos", len(grupos.get("nuevo", []))),
+               ("Se actualizan", len(grupos.get("actualiza", [])) + len(grupos.get("volvio", []))),
+               ("Sin cambio", plan.sin_cambio),
+               ("Pasan a Expirados", len(grupos.get("expira", [])) + len(grupos.get("expira_sin_reporte", []))),
+               ("Se eliminan", len(grupos.get("eliminar", []))),
+               ("No se tocan", len(grupos.get("sin_clave", [])) + len(grupos.get("repetida", [])))]
+    for col, (nombre, valor) in zip(st.columns(len(numeros)), numeros):
+        col.metric(nombre, f"{valor:,}")
+
+if not notion["con_sucursal"]:
+    st.caption("La base todavía no tiene la propiedad «Sucursal»: ese dato del reporte no se carga.")
+
+for caso, cambios in grupos.items():
+    titulo, regla = semanal.CASOS.get(caso, (caso, ""))
+    con_error = sum(1 for c in cambios if errores.get(_llave(c)))
+    etiqueta = f"{titulo} · {len(cambios):,}" + (f" · {con_error} con error" if con_error else "")
+    with st.expander(etiqueta, expanded=bool(con_error)):
+        st.caption(regla)
+        tabla = pd.DataFrame([_fila(c, errores.get(_llave(c))) for c in cambios])
+        if tabla["Notion"].isna().all():  # altas: todavía no tienen página en Notion
+            tabla = tabla.drop(columns="Notion")
+        st.dataframe(tabla, hide_index=True,
+                     column_config=COLUMNAS, width="stretch", height=min(36 * len(cambios) + 38, 420))
+
+excel = io.BytesIO()
+semanal.tabla(plan).to_excel(excel, index=False)
+b1, b2, _ = st.columns([1, 1, 2])
+b1.download_button("Descargar desglose (Excel)", excel.getvalue(), icon=":material/download:",
+                   file_name=f"plan_{fecha:%Y-%m-%d}.xlsx", width="stretch")
+if b2.button("Volver a leer Notion", icon=":material/refresh:", width="stretch",
+             help=f"Notion se leyó a las {datetime.fromtimestamp(notion['leido']):%H:%M}"):
+    st.session_state.pop("carga_notion", None)
+    st.session_state.pop("carga_resultado", None)
+    st.rerun()
+
+# ---------------------------------------------------------------------------
+# 3) Aplicar
+# ---------------------------------------------------------------------------
+
+if resultado:
+    st.info("Para otra carga, sube el reporte de la semana siguiente. Si vuelves a leer Notion verás qué "
+            "quedó pendiente.", icon=":material/info:")
+    st.stop()
+
+total = len(plan.altas) + len(plan.actualizaciones) + len(plan.eliminaciones)
+st.subheader("Aplicar en Notion")
+if not total:
+    st.success("No hay nada que cambiar en Notion.", icon=":material/check_circle:")
+    st.stop()
+if not token_escritura:
+    st.warning("Para aplicar falta NOTION_TOKEN_ESCRITURA en .streamlit/secrets.toml (integración con permiso "
+               "de insertar y actualizar contenido). El desglose de arriba sí es válido.", icon=":material/key_off:")
+    st.stop()
+
+ok = st.checkbox(f"Revisé el desglose: escribir {total:,} cambios en Notion "
+                 f"({len(plan.altas):,} altas, {len(plan.actualizaciones):,} actualizaciones, "
+                 f"{len(plan.eliminaciones):,} a la papelera).", key="carga_ok")
+if st.button("Aplicar carga", type="primary", icon=":material/cloud_upload:", disabled=not ok):
+    from hub.datos.notion_escritura import EscritorNotion
+
+    barra = st.progress(0.0, text="Escribiendo en Notion…")
+    try:
+        escritor = EscritorNotion(token_escritura, DS)
+        detalle = semanal.aplicar(plan, escritor,
+                                  lambda i, n: barra.progress(i / n, text=f"Escribiendo en Notion… {i:,} de {n:,}"))
+    except Exception as e:  # noqa: BLE001
+        barra.empty()
+        st.error(explicar_error(e), icon=":material/error:")
+        st.stop()
+    st.session_state["carga_resultado"] = {"detalle": detalle, "cuando": datetime.now()}
+    st.session_state.pop("carga_ok", None)
+    st.rerun()

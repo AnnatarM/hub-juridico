@@ -50,6 +50,13 @@ hub/datos/notion_escritura.py  escritura en Notion, solo para la carga semanal
 Pasa el reporte «Reporte_AntigSaldos_CxC SEM NN-vencidos-limpio.xlsx» (hoja Vencidos) a
 «Estatus Clientes Cobranza». Las reglas están en `hub/datos/semanal.py`.
 
+**Desde la app:** con `CARGA_SEMANAL = true` (o `NOTION_TOKEN_ESCRITURA`) en `secrets.toml`, la barra
+superior muestra «Consulta de clientes» y «Carga semanal». Ahí se sube el Excel, se ve el desglose por
+caso sin escribir nada, se confirma y se aplica; al final queda el desglose de lo que se hizo. En el
+Cloud Run de las sucursales no se pone ninguna de las dos: la pestaña no aparece.
+
+**Desde la terminal:**
+
 ```powershell
 # 1) Prueba en seco: no escribe nada; deja el detalle en salida\plan_<fecha>.xlsx
 .venv\Scripts\python scripts\carga_semanal.py "Reporte_AntigSaldos_CxC SEM 50-vencidos-limpio.xlsx"

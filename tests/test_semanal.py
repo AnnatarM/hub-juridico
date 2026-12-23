@@ -176,3 +176,47 @@ def test_script_en_seco_no_escribe(tmp_path, monkeypatch):
     assert Falso.escrituras == 0
     plan = pd.read_excel(tmp_path / "salida" / "plan_2026-12-16.xlsx")
     assert sorted(plan["Acción"]) == ["actualizar", "alta", "eliminar"]
+
+
+def test_casos_y_aplicar():
+    pagado = _pagina("p1", "00001", estado="Pagado/Resuelto")
+    volvio = _pagina("p2", "00002", estado="Pagado/Resuelto", saldo=1.0)
+    viejo = _pagina("p3", "00003", origen="Junio 2026", saldo=1.0)
+    plan = s.planear([pagado, volvio, viejo, _pagina("p4", "")], [_fila("00002"), _fila("00003"), _fila("00009")], HOY)
+    grupos = s.por_caso(plan)
+    assert list(grupos) == ["nuevo", "volvio", "expira", "eliminar", "sin_clave"]
+
+    class Escritor:
+        def __init__(self):
+            self.hechos = []
+
+        def crear(self, v):
+            self.hechos.append(("crear", v["Título"]))
+
+        def actualizar(self, pid, v):
+            if pid == "p3":
+                raise RuntimeError("falla")
+            self.hechos.append(("actualizar", pid))
+
+        def eliminar(self, pid):
+            self.hechos.append(("eliminar", pid))
+
+    e = Escritor()
+    avance = []
+    res = s.aplicar(plan, e, lambda i, n: avance.append((i, n)))
+    assert e.hechos == [("crear", "00009"), ("actualizar", "p2"), ("eliminar", "p1")]
+    assert [c.clave for c, err in res if err] == ["00003"]
+    assert avance[-1] == (4, 4)
+
+
+def test_vista_carga_solo_con_bandera(monkeypatch):
+    from hub.ui import comun
+
+    valores = {}
+    monkeypatch.setattr(comun, "_secreto", lambda k: valores.get(k, ""))
+    assert not comun.carga_semanal_activa()
+    valores["CARGA_SEMANAL"] = "true"
+    assert comun.carga_semanal_activa()
+    valores.clear()
+    valores["NOTION_TOKEN_ESCRITURA"] = "ntn_x"
+    assert comun.carga_semanal_activa()
