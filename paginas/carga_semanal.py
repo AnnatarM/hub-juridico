@@ -112,11 +112,9 @@ resultado = st.session_state.get("carga_resultado")
 
 
 def _fila(c: semanal.Cambio, error: str | None = None) -> dict:
-    fila = {"Clave": c.clave, "Cliente": c.cliente, "Cambios": semanal.detalle(c), "Nota": c.nota,
-            "Notion": c.url}
-    if resultado is not None:
-        fila["Resultado"] = f"Error: {error}" if error else "Hecho"
-    return fila
+    fila = {"Resultado": (f"Error: {error}" if error else "Hecho")} if resultado is not None else {}
+    cambios = "A la papelera de Notion" if c.accion == "eliminar" else semanal.detalle(c)
+    return fila | {"Clave": c.clave, "Cliente": c.cliente, "Cambios": cambios, "Nota": c.nota, "Notion": c.url}
 
 
 def _llave(c: semanal.Cambio) -> tuple:

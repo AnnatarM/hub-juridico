@@ -16,7 +16,8 @@ Contexto para Claude Code. Responde en **español de México**, de forma clara y
 ## Reglas de trabajo
 
 - **La app no escribe nada en Notion.** Su integración es de solo lectura. La única escritura es la
-  carga semanal (`scripts/carga_semanal.py --aplicar`, con `NOTION_TOKEN_ESCRITURA` aparte) y siempre se
+  carga semanal (pestaña «Carga semanal» o `scripts/carga_semanal.py --aplicar`, con
+  `NOTION_TOKEN_ESCRITURA` aparte; la pestaña solo sale con `CARGA_SEMANAL`/ese token, nunca en Cloud Run) y siempre se
   corre antes en seco y se revisa con Annatar.
 - **Reglas de la carga semanal** (`hub/datos/semanal.py`, reunión con Luis del 15 dic 2026): nuevos con
   Estado «Cliente» y Prioridad Baja; existentes solo saldo/interés/documentos/vencimiento (el Estado lo
