@@ -113,8 +113,15 @@ resultado = st.session_state.get("carga_resultado")
 
 def _fila(c: semanal.Cambio, error: str | None = None) -> dict:
     fila = {"Resultado": (f"Error: {error}" if error else "Hecho")} if resultado is not None else {}
-    cambios = "A la papelera de Notion" if c.accion == "eliminar" else semanal.detalle(c)
-    return fila | {"Clave": c.clave, "Cliente": c.cliente, "Cambios": cambios, "Nota": c.nota, "Notion": c.url}
+    if c.accion == "eliminar":
+        cambios = "A la papelera de Notion"
+    elif c.accion == "alta":  # clave y nombre ya van en sus columnas
+        cambios = "; ".join(f"{k}: {v}" for k, v in c.valores.items()
+                            if v not in (None, "") and k not in (semanal.P["clave"], semanal.P["cliente"]))
+    else:
+        cambios = semanal.detalle(c)
+    return fila | {"Clave": c.clave, "Cliente": c.cliente, "Cambios": cambios, "Nota": c.nota,
+                   "Notion": c.url or None}
 
 
 def _llave(c: semanal.Cambio) -> tuple:
@@ -155,7 +162,10 @@ for caso, cambios in grupos.items():
     etiqueta = f"{titulo} · {len(cambios):,}" + (f" · {con_error} con error" if con_error else "")
     with st.expander(etiqueta, expanded=bool(con_error)):
         st.caption(regla)
-        st.dataframe(pd.DataFrame([_fila(c, errores.get(_llave(c))) for c in cambios]), hide_index=True,
+        tabla = pd.DataFrame([_fila(c, errores.get(_llave(c))) for c in cambios])
+        if tabla["Notion"].isna().all():  # altas: todavía no tienen página en Notion
+            tabla = tabla.drop(columns="Notion")
+        st.dataframe(tabla, hide_index=True,
                      column_config=COLUMNAS, width="stretch", height=min(36 * len(cambios) + 38, 420))
 
 excel = io.BytesIO()
