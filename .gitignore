@@ -11,3 +11,6 @@ docs/*.csv
 
 # Planes de la carga semanal (datos de clientes)
 salida/
+# Reportes semanales de antigüedad de saldos (datos de clientes)
+reportes/
+*.xlsx
