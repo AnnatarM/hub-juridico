@@ -48,7 +48,7 @@ class EscritorNotion(ClienteNotion):
 
     def crear(self, valores: dict) -> dict:
         cuerpo = {"parent": {"type": "data_source_id", "data_source_id": self.ds}, "properties": self._props(valores)}
-        return self._peticion("POST", "/pages", json=cuerpo)
+        return self._peticion("POST", "/pages", seguro_repetir=False, json=cuerpo)
 
     def actualizar(self, page_id: str, valores: dict) -> dict:
         return self._peticion("PATCH", f"/pages/{page_id}", json={"properties": self._props(valores)})

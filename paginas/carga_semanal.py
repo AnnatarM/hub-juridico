@@ -24,6 +24,7 @@ from hub.ui.comun import _secreto, entorno_notion, fondo_aurora, pantalla_carga,
 
 DS = fuentes(entorno_notion())["vigente"]
 DS_REGISTRO = _secreto("NOTION_REGISTRO_CARGAS") or REGISTRO_CARGAS
+MINUTOS_DESGLOSE = 15  # más que esto entre leer Notion y aplicar: hay que volver a leer
 COLUMNAS = {"Clave": st.column_config.TextColumn(width="small"),
             "Cliente": st.column_config.TextColumn(width="medium"),
             "Campo": st.column_config.TextColumn(width="small"),
@@ -70,12 +71,12 @@ huella = hashlib.sha256(contenido).hexdigest()[:16]
 
 
 @st.cache_data(show_spinner=False, max_entries=4)
-def _leer_reporte(huella: str, _contenido: bytes) -> list[semanal.FilaReporte]:
-    return semanal.leer_reporte(io.BytesIO(_contenido))
+def _leer_reporte(huella: str, _contenido: bytes) -> tuple[list[semanal.FilaReporte], list[str]]:
+    return semanal.leer_reporte_con_avisos(io.BytesIO(_contenido))
 
 
 try:
-    reporte = _leer_reporte(huella, contenido)
+    reporte, avisos_reporte = _leer_reporte(huella, contenido)
 except Exception as e:  # noqa: BLE001
     st.error(f"No se pudo leer el Excel: {sin_markdown(e)}", icon=":material/error:")
     st.stop()
@@ -180,6 +181,12 @@ aviso_registro = None if resultado else registro.aviso(reg.cargas, fecha, regist
 if aviso_registro:
     nivel, texto = aviso_registro
     {"error": st.error, "warning": st.warning, "info": st.info}[nivel](texto, icon=":material/history:")
+if not resultado:
+    for nivel, texto in plan.avisos:
+        (st.error if nivel == "error" else st.warning)(texto, icon=":material/report:")
+    if avisos_reporte:
+        with st.expander(f"Revisa el Excel · {len(avisos_reporte)} detalle(s)", icon=":material/table_view:"):
+            st.markdown("\n".join(f"- {sin_markdown(a)}" for a in avisos_reporte))
 
 with st.container(key="resumen"):
     st.markdown("**Pre-informe**" if not resultado else "**Informe de lo que se pidió**")
@@ -221,7 +228,8 @@ semanal.tabla(plan).to_excel(excel, index=False)
 def _pdf() -> bytes:
     from hub.datos import informe_pdf
 
-    datos = informe_pdf.Datos(plan, archivo.name, len(reporte), fecha, aviso_registro)
+    datos = informe_pdf.Datos(plan, archivo.name, len(reporte), fecha, aviso_registro,
+                              otros=plan.avisos + [("warning", a) for a in avisos_reporte])
     if resultado:
         carga = resultado.get("carga")
         datos.aplicada, datos.errores = resultado["cuando"], errores
@@ -269,31 +277,40 @@ ok = st.checkbox(f"Revisé el desglose: escribir {total:,} cambios en Notion "
                  "a la papelera).", key="carga_ok")
 if aviso_registro and aviso_registro[0] == "error":
     ok = st.checkbox("Sé que esta semana ya se aplicó y quiero aplicarla otra vez.", key="carga_repetir") and ok
+if any(n == "error" for n, _ in plan.avisos):
+    ok = st.checkbox("Revisé el aviso del reporte y sí es el archivo correcto.", key="carga_reporte_ok") and ok
+minutos = (time.time() - notion["leido"]) / 60
+if minutos > MINUTOS_DESGLOSE:
+    st.warning(f"El desglose se armó hace {minutos:.0f} minutos y Cobranza pudo cambiar algo en Notion desde "
+               "entonces. Vuelve a leer Notion antes de aplicar.", icon=":material/schedule:")
+    ok = False
 if st.button("Aplicar carga", type="primary", icon=":material/cloud_upload:", disabled=not ok):
     from hub.datos.notion_escritura import EscritorNotion
 
     barra = st.progress(0.0, text="Escribiendo en Notion…")
+    cuando = datetime.now(registro.MX)
     try:
         escritor = EscritorNotion(token_escritura, DS)
+        if reg.lugar == "notion":
+            reg.escritor = EscritorNotion(token_escritura, reg.ds)
+        anotador = registro.Anotador(reg, fecha, archivo.name, cuando)
+        faltan = semanal.propiedades_faltantes(plan, escritor)
+        if faltan:
+            raise ValueError(f"La base de Notion ya no tiene estas propiedades: {', '.join(faltan)}. "
+                             "No se escribió nada. Revisa si alguien las renombró.")
+        anotador.empezar()  # fila «(incompleta)» por si la carga se interrumpe
         detalle = semanal.aplicar(plan, escritor,
-                                  lambda i, n: barra.progress(i / n, text=f"Escribiendo en Notion… {i:,} de {n:,}"))
+                                  lambda i, n: barra.progress(i / n, text=f"Escribiendo en Notion… {i:,} de {n:,}"),
+                                  punto=anotador.avance)
     except Exception as e:  # noqa: BLE001
         barra.empty()
-        st.error(explicar_error(e), icon=":material/error:")
+        st.error(explicar_error(e) if not isinstance(e, ValueError) else str(e), icon=":material/error:")
         st.stop()
-    cuando = datetime.now()
-    carga, registro_error = None, None
-    if any(not e for _, e in detalle):  # se anota solo si algo sí se escribió
-        carga = registro.carga_de(detalle, fecha, archivo.name, cuando)
-        try:
-            if reg.lugar == "notion":
-                reg.escritor = EscritorNotion(token_escritura, reg.ds)
-            reg.agregar(carga)
-            reg.cargas.append(carga)
-        except Exception as e:  # noqa: BLE001
-            registro_error = explicar_error(e)
+    anotador.terminar(detalle)
+    carga, registro_error = anotador.carga, anotador.error
     st.session_state["carga_resultado"] = {"detalle": detalle, "cuando": cuando, "carga": carga,
                                            "registro_error": registro_error}
     st.session_state.pop("carga_ok", None)
     st.session_state.pop("carga_repetir", None)
+    st.session_state.pop("carga_reporte_ok", None)
     st.rerun()

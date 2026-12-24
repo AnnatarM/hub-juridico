@@ -35,13 +35,15 @@ class Carga:
     actualizados: int = 0
     eliminados: int = 0
     errores: int = 0
+    completa: bool = True  # False mientras se aplica o si se interrumpió a la mitad
 
     @property
     def fecha(self) -> date:
         return date.fromisoformat(self.fecha_carga[:10])
 
     def nombre(self) -> str:
-        return (f"SEM {self.semana} · " if self.semana else "") + f"{self.fecha:%d/%m/%Y}"
+        return ((f"SEM {self.semana} · " if self.semana else "") + f"{self.fecha:%d/%m/%Y}"
+                + ("" if self.completa else " (incompleta)"))
 
 
 def semana_de(nombre_archivo: str) -> int | None:
@@ -53,23 +55,56 @@ def semana_de(nombre_archivo: str) -> int | None:
 def aviso(cargas: list[Carga], fecha: date, semana: int | None) -> tuple[str, str] | None:
     """(nivel, texto) para mostrar antes de aplicar; None si todo está en orden.
 
-    nivel: "error" (esta semana ya se aplicó), "warning" (se saltaron semanas) o "info" (primera carga).
+    nivel: "error" (esta semana ya se aplicó completa: pide confirmar), "warning" (se saltaron
+    semanas, la semana del archivo no cuadra o una carga anterior quedó a medias) o "info" (primera carga).
     """
+    avisos: list[tuple[str, str]] = []
+    if semana:
+        iso = fecha.isocalendar().week
+        distancia = min(abs(iso - semana), 52 - abs(iso - semana))  # cuenta el cambio de año (52 -> 1)
+        if distancia > 1:
+            avisos.append(("warning", f"El archivo dice semana {semana}, pero la fecha de carga {fecha:%d/%m/%Y} "
+                                      f"es de la semana {iso}. Revisa que sea el archivo y la fecha correctos."))
     if not cargas:
-        return ("info", "No hay cargas registradas: esta será la primera. El monto de liquidados puede incluir "
-                        "pagos de semanas anteriores, no solo de esta semana.")
-    ultima = max(cargas, key=lambda c: (c.fecha_carga, c.aplicada))
-    repetida = next((c for c in cargas if semana and c.semana == semana and c.fecha.year == fecha.year
-                     and abs((c.fecha - fecha).days) < 60), None)
-    if repetida:
-        return ("error", f"La semana {semana} ya se aplicó el {datetime.fromisoformat(repetida.aplicada):%d/%m/%Y %H:%M}. "
-                         "Si la vuelves a aplicar, los montos del registro se duplicarían.")
+        avisos.append(("info", "No hay cargas registradas: esta será la primera. El monto de liquidados puede "
+                               "incluir pagos de semanas anteriores, no solo de esta semana."))
+        return _peor(avisos)
+    misma = [c for c in cargas if semana and c.semana == semana and abs((c.fecha - fecha).days) < 60]
+    if any(c.completa for c in misma):
+        c = next(c for c in misma if c.completa)
+        avisos.append(("error", f"La semana {semana} ya se aplicó el {_cuando(c)}. Si la vuelves a aplicar, "
+                                "los montos del registro se duplicarían."))
+    elif misma:
+        avisos.append(("warning", f"La carga de la semana {semana} del {_cuando(misma[-1])} quedó a medias. "
+                                  "Aplicarla otra vez termina lo que faltó: el registro sumará las dos partes sin "
+                                  "contar dos veces lo que ya se hizo."))
+    completas = [c for c in cargas if c.completa] or cargas
+    ultima = max(completas, key=lambda c: (c.fecha_carga, c.aplicada))
     dias = (fecha - ultima.fecha).days
-    if dias > DIAS_SEMANA_SALTADA:
+    if dias < 0 and not misma:
+        avisos.append(("warning", f"Ya hay una carga con fecha posterior ({ultima.nombre()}). ¿Es un reporte viejo?"))
+    elif dias > DIAS_SEMANA_SALTADA:
         semanas = round(dias / 7)
-        return ("warning", f"La última carga aplicada fue {ultima.nombre()} (hace {dias} días, unas {semanas} semanas). "
-                           "Los montos de esta carga pueden juntar varias semanas: no los reportes como de una sola.")
-    return None
+        avisos.append(("warning", f"La última carga aplicada fue {ultima.nombre()} (hace {dias} días, unas {semanas} "
+                                  "semanas). Los montos de esta carga pueden juntar varias semanas: no los reportes "
+                                  "como de una sola."))
+    return _peor(avisos)
+
+
+def _cuando(c: Carga) -> str:
+    try:
+        return f"{datetime.fromisoformat(c.aplicada):%d/%m/%Y %H:%M}"
+    except ValueError:
+        return f"{c.fecha:%d/%m/%Y}"
+
+
+def _peor(avisos: list[tuple[str, str]]) -> tuple[str, str] | None:
+    """Junta los avisos en uno, con el nivel más alto."""
+    if not avisos:
+        return None
+    orden = {"error": 0, "warning": 1, "info": 2}
+    nivel = min((n for n, _ in avisos), key=orden.get)
+    return nivel, " ".join(t for _, t in sorted(avisos, key=lambda a: orden[a[0]]))
 
 
 # ---------------------------------------------------------------------------
@@ -90,11 +125,20 @@ class RegistroArchivo:
         nombres = {f.name for f in fields(Carga)}
         return [Carga(**{k: v for k, v in d.items() if k in nombres}) for d in datos]
 
-    def agregar(self, carga: Carga) -> None:
-        cargas = [asdict(c) for c in self.leer()] + [asdict(carga)]
+    def _guardar(self, cargas: list[Carga]) -> None:
         temporal = self.ruta.with_suffix(".tmp")
-        temporal.write_text(json.dumps(cargas, ensure_ascii=False, indent=2), encoding="utf-8")
+        temporal.write_text(json.dumps([asdict(c) for c in cargas], ensure_ascii=False, indent=2), encoding="utf-8")
         temporal.replace(self.ruta)
+
+    def agregar(self, carga: Carga) -> int:
+        cargas = self.leer() + [carga]
+        self._guardar(cargas)
+        return len(cargas) - 1
+
+    def actualizar(self, llave: int, carga: Carga) -> None:
+        cargas = self.leer()
+        cargas[llave] = carga
+        self._guardar(cargas)
 
 
 # ---------------------------------------------------------------------------
@@ -132,13 +176,20 @@ class RegistroNotion:
             for campo in ("monto_nuevos", "monto_liquidado"):
                 valores[campo] = float(valores[campo] or 0)
             valores["archivo"] = valores["archivo"] or ""
+            valores["completa"] = "incompleta" not in (p.get("Carga") or "").lower()
             cargas.append(Carga(**valores))
         return cargas
 
-    def agregar(self, carga: Carga) -> None:
+    @staticmethod
+    def _valores(carga: Carga) -> dict:
+        return {"Carga": carga.nombre(), **{nombre: getattr(carga, campo) for nombre, campo in PROPIEDADES.items()}}
+
+    def agregar(self, carga: Carga) -> str | None:
         """Necesita un escritor (notion_escritura.EscritorNotion) apuntando a la base del registro."""
-        valores = {"Carga": carga.nombre(), **{nombre: getattr(carga, campo) for nombre, campo in PROPIEDADES.items()}}
-        self.escritor.crear(valores)
+        return (self.escritor.crear(self._valores(carga)) or {}).get("id")
+
+    def actualizar(self, llave: str, carga: Carga) -> None:
+        self.escritor.actualizar(llave, self._valores(carga))
 
 
 # ---------------------------------------------------------------------------
@@ -146,7 +197,7 @@ class RegistroNotion:
 # ---------------------------------------------------------------------------
 
 
-def carga_de(detalle, fecha: date, archivo: str, aplicada: datetime | None = None) -> Carga:
+def carga_de(detalle, fecha: date, archivo: str, aplicada: datetime | None = None, completa: bool = True) -> Carga:
     """Carga con lo que SÍ se escribió (detalle de semanal.aplicar: [(Cambio, error|None)]).
 
     Los montos son sobre el Saldo; un cambio con error no se cuenta.
@@ -162,8 +213,52 @@ def carga_de(detalle, fecha: date, archivo: str, aplicada: datetime | None = Non
         nuevos=len(del_caso("nuevo")), monto_nuevos=round(sum(c.saldo for c in del_caso("nuevo")), 2),
         liquidados=len(del_caso("liquida")), monto_liquidado=round(sum(c.saldo for c in del_caso("liquida")), 2),
         expiran=len(del_caso("expira", "expira_sin_reporte")), actualizados=len(del_caso("actualiza", "volvio")),
-        eliminados=len(del_caso("vacia")), errores=sum(1 for _, e in detalle if e),
+        eliminados=len(del_caso("vacia")), errores=sum(1 for _, e in detalle if e), completa=completa,
     )
+
+
+class Anotador:
+    """Va anotando una carga en el registro mientras se aplica, para que una interrupción no la pierda.
+
+    empezar() crea la fila «(incompleta)» antes de escribir nada; avance() la actualiza con lo hecho
+    hasta ahí; terminar() deja los números finales y la marca completa. Si el registro falla, la
+    carga sigue (los cambios en Notion importan más) y `error` dice qué pasó.
+    """
+
+    def __init__(self, reg, fecha: date, archivo: str, aplicada: datetime | None = None):
+        self.reg, self.fecha, self.archivo = reg, fecha, archivo
+        self.aplicada = aplicada or datetime.now(MX)
+        self.llave = None
+        self.error: str | None = None
+        self.carga: Carga | None = None
+
+    def _anotar(self, detalle, completa: bool) -> None:
+        if self.error:
+            return
+        self.carga = carga_de(detalle, self.fecha, self.archivo, self.aplicada, completa)
+        try:
+            if self.llave is None:
+                self.llave = self.reg.agregar(self.carga)
+                if self.llave is None:
+                    raise RuntimeError("el registro no regresó el id de la fila")
+            else:
+                self.reg.actualizar(self.llave, self.carga)
+        except Exception as e:  # noqa: BLE001
+            from .notion import explicar_error
+
+            self.error = explicar_error(e)
+
+    def empezar(self) -> None:
+        self._anotar([], completa=False)
+
+    def avance(self, detalle) -> None:
+        self._anotar(detalle, completa=False)
+
+    def terminar(self, detalle) -> None:
+        """Completa solo si todo salió bien; con errores queda «(incompleta)» y se puede reaplicar."""
+        self._anotar(detalle, completa=bool(detalle) and not any(e for _, e in detalle))
+        if self.carga and not self.error:
+            self.reg.cargas.append(self.carga)
 
 
 def abrir(cliente, data_source_id: str | None):

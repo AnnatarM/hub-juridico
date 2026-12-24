@@ -39,6 +39,7 @@ class Datos:
     aplicada: datetime | None = None  # si ya se aplicó
     errores: dict | None = None  # (accion, clave, page_id) -> error, solo si se aplicó
     registro: str | None = None  # cómo quedó anotada en el registro (o el error)
+    otros: list | None = None  # más avisos (nivel, texto): del reporte y del plan
 
 
 class _PDF(FPDF):
@@ -102,8 +103,7 @@ def generar(d: Datos) -> bytes:
     else:
         _caja(pdf, "Pre-informe: todavía no se escribió nada en Notion. Los números son lo que se haría al aplicar.",
               AZUL)
-    if d.aviso:
-        nivel, texto = d.aviso
+    for nivel, texto in ([d.aviso] if d.aviso else []) + list(d.otros or []):
         _caja(pdf, texto, ROJO if nivel == "error" else NARANJA if nivel == "warning" else GRIS)
 
     # Montos y conteos

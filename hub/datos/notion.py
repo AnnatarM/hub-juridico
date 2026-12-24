@@ -57,10 +57,22 @@ class ClienteNotion:
         self._pausa = pausa
         self._timeout = timeout
 
-    def _peticion(self, metodo: str, ruta: str, **kwargs) -> dict:
+    def _peticion(self, metodo: str, ruta: str, seguro_repetir: bool = True, **kwargs) -> dict:
+        """Petición a Notion con reintentos.
+
+        429 (límite de peticiones) siempre se reintenta: Notion no hizo nada. Errores 5xx y fallas de
+        red solo si `seguro_repetir`: al crear una página no, porque Notion pudo haberla creado aunque
+        la respuesta no llegara (se duplicaría el cliente).
+        """
         for intento in range(5):
-            r = self._s.request(metodo, f"{API}{ruta}", timeout=self._timeout, **kwargs)
-            if r.status_code == 429 or r.status_code >= 500:
+            try:
+                r = self._s.request(metodo, f"{API}{ruta}", timeout=self._timeout, **kwargs)
+            except (requests.ConnectionError, requests.Timeout):
+                if not seguro_repetir or intento == 4:
+                    raise
+                time.sleep(1 + intento)
+                continue
+            if r.status_code == 429 or (r.status_code >= 500 and seguro_repetir):
                 espera = float(r.headers.get("Retry-After", 1 + intento))
                 time.sleep(espera)
                 continue

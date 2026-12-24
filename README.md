@@ -86,7 +86,15 @@ caso; después de aplicar, «Informe aplicado (PDF)» trae además el resultado 
 (`NOTION_REGISTRO_CARGAS`; las dos integraciones deben estar conectadas a ella). Antes de aplicar, la
 app avisa si esa semana ya se aplicó o si se saltaron semanas, para no inflar los informes. Si no puede
 leer la base, usa `registro_cargas.json` en la carpeta de la app y lo dice. En el script, `--repetir`
-aplica una semana que ya está en el registro.
+aplica una semana que ya está en el registro. `--forzar` aplica aunque el reporte parezca incompleto.
+
+**Protecciones** (pruebas en `tests/test_casos_carga.py`): filas de totales o claves con letras se
+saltan y se avisan; montos con `$` y comas, fechas como texto o número de serie de Excel se leen bien;
+si menos del 40 % de los Vigente vienen en el reporte pide confirmar; si una propiedad de Notion fue
+renombrada no escribe nada; tras 10 errores seguidos (token sin permiso, sin internet) se detiene; al
+crear clientes no reintenta tras una caída (no duplica); el registro se va anotando cada 10 cambios
+como «(incompleta)», así una carga interrumpida se puede volver a aplicar sin duplicar clientes ni
+montos; si el desglose tiene más de 15 minutos pide volver a leer Notion antes de aplicar.
 
 ## Desplegar en Cloud Run
 

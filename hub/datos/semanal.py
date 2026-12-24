@@ -139,9 +139,22 @@ class FilaReporte:
 
 
 def _fecha(v) -> date | None:
+    """Fecha del Excel: celda de fecha, número de serie de Excel, '24/11/2026' o '2026-11-24'."""
     if v is None or (not isinstance(v, (date, datetime)) and pd.isna(v)):
         return None
-    t = pd.to_datetime(v, errors="coerce", dayfirst=True)
+    if isinstance(v, datetime):
+        return v.date()
+    if isinstance(v, date):
+        return v
+    if isinstance(v, (int, float)):  # número de serie de Excel (días desde 1899-12-30)
+        return (pd.Timestamp("1899-12-30") + pd.Timedelta(days=float(v))).date() if 20000 < v < 80000 else None
+    texto = str(v).strip()
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}([ T].*)?", texto):  # ISO: año primero (dayfirst lo leería al revés)
+        try:
+            return date.fromisoformat(texto[:10])
+        except ValueError:
+            return None
+    t = pd.to_datetime(texto, errors="coerce", dayfirst=True)
     return None if pd.isna(t) else t.date()
 
 
@@ -152,34 +165,69 @@ def _texto(v) -> str:
 
 
 def _numero(v) -> float:
+    """Número del Excel; acepta texto como '$1,234.50' o '(1,234.50)' (negativo)."""
+    if isinstance(v, str):
+        texto = v.strip().replace("$", "").replace(",", "").replace(" ", "")
+        negativo = texto.startswith("(") and texto.endswith(")")
+        v = ("-" + texto.strip("()")) if negativo else texto
     n = pd.to_numeric(v, errors="coerce")
     return 0.0 if pd.isna(n) else round(float(n), 2)
 
 
+def _es_numero(v) -> bool:
+    if v is None or (isinstance(v, float) and pd.isna(v)) or (isinstance(v, str) and not v.strip()):
+        return False
+    return not pd.isna(pd.to_numeric(str(v).strip().replace("$", "").replace(",", "").strip("()"), errors="coerce"))
+
+
 def leer_reporte(ruta: str | Path, hoja: str | None = None) -> list[FilaReporte]:
+    """Lee el reporte de vencidos (ver leer_reporte_con_avisos). Solo las filas."""
+    return leer_reporte_con_avisos(ruta, hoja)[0]
+
+
+def leer_reporte_con_avisos(ruta: str | Path, hoja: str | None = None) -> tuple[list[FilaReporte], list[str]]:
     """Lee el reporte de vencidos. Busca la hoja «Vencidos» (o la primera) y la fila con «Clave».
 
     Si una clave sale en varias filas, se juntan: se suman saldos y documentos y queda el
-    vencimiento más antiguo.
+    vencimiento más antiguo. Las filas con una «clave» que no es número (totales, notas) se
+    saltan. Devuelve (filas, avisos) para que quien carga revise lo que no cuadra.
     """
+    avisos: list[str] = []
     libro = pd.read_excel(ruta, sheet_name=None, header=None, dtype=object)
     if hoja is None:
-        hoja = next((h for h in libro if _columna(h) == "vencidos"), next(iter(libro)))
+        hoja = next((h for h in libro if _columna(h) == "vencidos"), None)
+        if hoja is None:
+            hoja = next(iter(libro))
+            avisos.append(f"El archivo no tiene hoja «Vencidos»: se usó «{hoja}». Revisa que sea el reporte correcto.")
+    elif hoja not in libro:
+        raise ValueError(f"El archivo no tiene la hoja «{hoja}».")
     crudo = libro[hoja]
-    encabezado = next((i for i, fila in crudo.iterrows() if "clave" in {_columna(v) for v in fila if v is not None}), None)
+    encabezado = next((i for i, fila in crudo.iterrows()
+                       if "clave" in {_columna(v) for v in fila if v is not None and not pd.isna(v)}), None)
     if encabezado is None:
-        raise ValueError(f"La hoja «{hoja}» no tiene una columna «Clave».")
+        raise ValueError(f"La hoja «{hoja}» no tiene una columna «Clave». ¿Es el reporte de antigüedad de saldos?")
     df = crudo.iloc[encabezado + 1:].copy()
-    df.columns = [_columna(c) for c in crudo.iloc[encabezado]]
+    df.columns = [_columna(c) if c is not None and not pd.isna(c) else "" for c in crudo.iloc[encabezado]]
     faltan = [c for c in ("clave", "cliente", "saldo") if c not in df.columns]
     if faltan:
         raise ValueError(f"Faltan columnas en el reporte: {', '.join(faltan)}.")
+    opcionales = [n for c, n in (("f ven", "F. Ven"), ("interes", "Interes"), ("saldo total", "Saldo Total"),
+                                 ("documentos", "Documentos")) if c not in df.columns]
+    if opcionales:
+        avisos.append(f"Faltan columnas: {', '.join(opcionales)}. Esos datos se cargarían vacíos o en cero.")
 
     juntas: dict[str, FilaReporte] = {}
+    saltadas, sin_saldo, sin_fecha, repetidas = [], [], [], set()
     for _, f in df.iterrows():
-        clave = normalizar_clave(f.get("clave"))
-        if not clave:
+        crudo_clave = f.get("clave")
+        if crudo_clave is None or (isinstance(crudo_clave, float) and pd.isna(crudo_clave)) or not str(crudo_clave).strip():
             continue
+        clave = normalizar_clave(crudo_clave)
+        if not clave.isdigit():
+            saltadas.append(str(crudo_clave).strip())
+            continue
+        if not _es_numero(f.get("saldo")):
+            sin_saldo.append(clave)
         fila = FilaReporte(
             clave=clave,
             cliente=_texto(f.get("cliente")),
@@ -187,10 +235,13 @@ def leer_reporte(ruta: str | Path, hoja: str | None = None) -> list[FilaReporte]
             vencimiento=_fecha(f.get("f ven")),
             saldo=_numero(f.get("saldo")),
             interes=_numero(f.get("interes")),
-            saldo_total=_numero(f.get("saldo total")) or _numero(f.get("saldo")) + _numero(f.get("interes")),
+            saldo_total=_numero(f.get("saldo total")) or round(_numero(f.get("saldo")) + _numero(f.get("interes")), 2),
             sucursal=_texto(f.get("sucursal")),
         )
+        if fila.vencimiento is None and "f ven" in df.columns:
+            sin_fecha.append(clave)
         if clave in juntas:
+            repetidas.add(clave)
             a = juntas[clave]
             a.documentos += fila.documentos
             a.saldo = round(a.saldo + fila.saldo, 2)
@@ -200,7 +251,20 @@ def leer_reporte(ruta: str | Path, hoja: str | None = None) -> list[FilaReporte]
             a.vencimiento = min(fechas) if fechas else None
         else:
             juntas[clave] = fila
-    return list(juntas.values())
+
+    def _lista(xs):
+        return ", ".join(xs[:8]) + (f" y {len(xs) - 8} más" if len(xs) > 8 else "")
+
+    if saltadas:
+        avisos.append(f"Se saltaron {len(saltadas)} filas cuya clave no es un número (totales o notas): {_lista(saltadas)}.")
+    if sin_saldo:
+        avisos.append(f"{len(sin_saldo)} claves sin saldo numérico (se cargarían con $0.00): {_lista(sin_saldo)}.")
+    if sin_fecha:
+        avisos.append(f"{len(sin_fecha)} claves sin fecha de vencimiento válida: {_lista(sin_fecha)}.")
+    if repetidas:
+        avisos.append(f"{len(repetidas)} claves vienen en varias filas y se juntaron (se suman saldos): "
+                      f"{_lista(sorted(repetidas))}.")
+    return list(juntas.values()), avisos
 
 
 # ---------------------------------------------------------------------------
@@ -232,6 +296,7 @@ class Plan:
     eliminaciones: list[Cambio] = field(default_factory=list)
     revisar: list[Cambio] = field(default_factory=list)  # problemas de datos (sin clave, repetidas): no se tocan
     sin_cambio: int = 0
+    avisos: list[tuple[str, str]] = field(default_factory=list)  # (nivel, texto): "error" pide confirmar
 
     def todos(self) -> list[Cambio]:
         return self.altas + self.actualizaciones + self.eliminaciones + self.revisar
@@ -344,6 +409,13 @@ def planear(paginas: list[dict], reporte: list[FilaReporte], hoy: date, con_sucu
         por_clave.setdefault(clave, []).append((pg, p))
 
     en_reporte = {f.clave for f in reporte}
+    # ¿Reporte incompleto o equivocado? Normalmente casi todos los Vigente de Notion vienen cada semana.
+    vigentes = {c for c, ex in por_clave.items() if any(p.get(P["morosidad"]) == VIGENTE for _, p in ex)}
+    if len(vigentes) >= 20:
+        vienen = len(vigentes & en_reporte) / len(vigentes)
+        if vienen < 0.4:
+            plan.avisos.append(("error", f"Solo {vienen:.0%} de los clientes Vigente de Notion vienen en este reporte. "
+                                         "¿Es el archivo completo y de la semana correcta? Revisa antes de aplicar."))
 
     for f in reporte:
         existentes = por_clave.get(f.clave, [])
@@ -485,17 +557,42 @@ def por_caso(plan: Plan) -> dict[str, list[Cambio]]:
     return {k: v for k, v in grupos.items() if v}
 
 
-def aplicar(plan: Plan, escritor, avance=None) -> list[tuple[Cambio, str | None]]:
+MAX_ERRORES_SEGUIDOS = 10
+
+
+def propiedades_faltantes(plan: Plan, escritor) -> list[str]:
+    """Propiedades que el plan quiere escribir y no existen en la base (p. ej. alguien renombró una)."""
+    if not hasattr(escritor, "tiene"):
+        return []
+    usadas = {k for c in plan.altas + plan.actualizaciones for k in c.valores}
+    return sorted(k for k in usadas if not escritor.tiene(k))
+
+
+def aplicar(plan: Plan, escritor, avance=None, punto=None, cada: int = 10) -> list[tuple[Cambio, str | None]]:
     """Escribe en Notion las altas, actualizaciones y eliminaciones del plan.
 
     `escritor` es un notion_escritura.EscritorNotion. `avance(hechos, total)` es opcional (barra de
-    progreso). Devuelve (cambio, error o None) por cada uno; un error no detiene los demás.
+    progreso). `punto(resultados)` se llama cada `cada` cambios con lo hecho hasta ahí (para ir
+    anotando el registro por si la carga se interrumpe). Devuelve (cambio, error o None) por cada uno.
+    Un error no detiene los demás, salvo que fallen MAX_ERRORES_SEGUIDOS seguidos (token sin permiso,
+    sin internet, base cambiada): entonces no se intenta el resto y se marca así.
+    Antes de escribir nada revisa que existan todas las propiedades; si falta alguna, no escribe nada.
     """
     from .notion import explicar_error
 
+    faltan = propiedades_faltantes(plan, escritor)
+    if faltan:
+        raise ValueError(f"La base de Notion ya no tiene estas propiedades: {', '.join(faltan)}. "
+                         "No se escribió nada. Revisa si alguien las renombró.")
     pendientes = plan.altas + plan.actualizaciones + plan.eliminaciones
-    resultados = []
+    resultados: list[tuple[Cambio, str | None]] = []
+    seguidos = 0
     for i, c in enumerate(pendientes, 1):
+        if seguidos >= MAX_ERRORES_SEGUIDOS:
+            ultimo = resultados[-1][1]
+            resultados += [(x, f"No se intentó: se detuvo tras {seguidos} errores seguidos ({ultimo})")
+                           for x in pendientes[i - 1:]]
+            break
         try:
             if c.accion == "alta":
                 escritor.crear(c.valores)
@@ -504,10 +601,14 @@ def aplicar(plan: Plan, escritor, avance=None) -> list[tuple[Cambio, str | None]
             elif c.accion == "eliminar":
                 escritor.eliminar(c.page_id)
             resultados.append((c, None))
+            seguidos = 0
         except Exception as e:  # noqa: BLE001
             resultados.append((c, explicar_error(e, detalle_tecnico=True)))
+            seguidos += 1
         if avance:
             avance(i, len(pendientes))
+        if punto and i % cada == 0 and i < len(pendientes):
+            punto(resultados)
     return resultados
 
 

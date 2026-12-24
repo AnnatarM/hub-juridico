@@ -53,6 +53,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--fecha", help="fecha de la carga AAAA-MM-DD (por omisión, hoy en Ciudad de México)")
     ap.add_argument("--hoja", help="nombre de la hoja (por omisión «Vencidos» o la primera)")
     ap.add_argument("--repetir", action="store_true", help="aplicar aunque esa semana ya esté en el registro")
+    ap.add_argument("--forzar", action="store_true", help="aplicar aunque el reporte parezca incompleto")
     a = ap.parse_args(argv)
 
     hoy = date.fromisoformat(a.fecha) if a.fecha else datetime.now(ZoneInfo("America/Mexico_City")).date()
@@ -65,7 +66,13 @@ def main(argv: list[str] | None = None) -> int:
               else "Falta NOTION_TOKEN en .streamlit/secrets.toml.")
         return 1
 
-    reporte = semanal.leer_reporte(a.reporte, a.hoja)
+    try:
+        reporte, avisos_reporte = semanal.leer_reporte_con_avisos(a.reporte, a.hoja)
+    except ValueError as e:
+        print(f"No se pudo leer el reporte: {e}")
+        return 1
+    for aviso in avisos_reporte:
+        print(f"Aviso del Excel: {aviso}")
     if not reporte:
         print("El reporte no trae clientes: no se hizo nada.")
         return 1
@@ -96,6 +103,8 @@ def main(argv: list[str] | None = None) -> int:
     print(_resumen(plan, len(reporte)))
     if avisar:
         print(f"\n{'¡OJO! ' if avisar[0] != 'info' else ''}{avisar[1]}")
+    for nivel, texto in plan.avisos:
+        print(f"\n¡OJO! {texto}")
     if not con_sucursal:
         print("  (La base aún no tiene la propiedad «Sucursal»: no se escribe la sucursal.)")
 
@@ -114,26 +123,33 @@ def main(argv: list[str] | None = None) -> int:
     if avisar and avisar[0] == "error" and not a.repetir:
         print("No se aplicó. Si de verdad quieres repetir esta semana, corre de nuevo con --repetir.")
         return 1
+    if any(n == "error" for n, _ in plan.avisos) and not a.forzar:
+        print("No se aplicó por el aviso del reporte. Si sí es el archivo correcto, corre de nuevo con --forzar.")
+        return 1
+    faltan = semanal.propiedades_faltantes(plan, cliente)
+    if faltan:
+        print(f"La base de Notion ya no tiene estas propiedades: {', '.join(faltan)}. No se escribió nada.")
+        return 1
 
-    resultados = semanal.aplicar(plan, cliente)
+    if reg.lugar == "notion":
+        from hub.datos.notion_escritura import EscritorNotion
+
+        reg.escritor = EscritorNotion(token, reg.ds)
+    anotador = registro.Anotador(reg, hoy, a.reporte.name)
+    anotador.empezar()
+    resultados = semanal.aplicar(plan, cliente, punto=anotador.avance)
+    anotador.terminar(resultados)
     errores = 0
     for c, error in resultados:
         if error:
             errores += 1
             print(f"  ✗ {c.accion} {c.clave} {c.cliente}: {error}")
     print(f"\nListo: {len(resultados) - errores} cambios escritos en Notion, {errores} con error.")
-    if len(resultados) > errores:
-        carga = registro.carga_de(resultados, hoy, a.reporte.name)
-        try:
-            if reg.lugar == "notion":
-                from hub.datos.notion_escritura import EscritorNotion
-
-                reg.escritor = EscritorNotion(token, reg.ds)
-            reg.agregar(carga)
-            print(f"Anotada en el registro de cargas como {carga.nombre()}.")
-        except Exception as e:  # noqa: BLE001
-            print(f"No se pudo anotar la carga en el registro: {explicar_error(e)} Anótala a mano.")
-            errores += 1
+    if anotador.error:
+        print(f"No se pudo anotar la carga en el registro: {anotador.error} Anótala a mano.")
+        errores += 1
+    elif anotador.carga:
+        print(f"Anotada en el registro de cargas como {anotador.carga.nombre()}.")
     return 1 if errores else 0
 
 
