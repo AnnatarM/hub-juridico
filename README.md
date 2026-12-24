@@ -79,7 +79,8 @@ Cloud Run de las sucursales no se pone ninguna de las dos: la pestaña no aparec
 `--fecha AAAA-MM-DD` cambia la fecha de la carga (para repetir una semana pasada).
 
 **Pre-informe:** antes de aplicar se ve la suma del Saldo (sin interés) de los que se liquidan
-(ingresado) y de los clientes nuevos, más los conteos.
+(ingresado) y de los clientes nuevos, más los conteos. El botón «Pre-informe (PDF)» lo descarga con todos los cambios por
+caso; después de aplicar, «Informe aplicado (PDF)» trae además el resultado de cada cambio.
 
 **Registro de cargas:** cada carga aplicada se anota en la base de Notion «Registro de cargas semanales»
 (`NOTION_REGISTRO_CARGAS`; las dos integraciones deben estar conectadas a ella). Antes de aplicar, la

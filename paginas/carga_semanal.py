@@ -106,7 +106,7 @@ if st.session_state.pop("forzar_recarga", False):  # botón «Actualizar» de la
     st.session_state.pop("carga_resultado", None)
 if "carga_notion" not in st.session_state or st.session_state.get("carga_huella") != huella:
     st.session_state.pop("carga_resultado", None)
-    aviso = pantalla_carga("Leyendo Notion", ("Estatus Clientes Cobranza", "Registro de cargas", "Comparando con el reporte"),
+    aviso = pantalla_carga("Preparando desglose de carga", ("Leyendo Notion", "Registro de cargas", "Comparando con el reporte"),
                            f"{len(reporte):,} clientes en el reporte. Tarda unos segundos; todavía no se escribe nada.")
     try:
         _leer_notion()
@@ -216,9 +216,28 @@ for caso, cambios in grupos.items():
 
 excel = io.BytesIO()
 semanal.tabla(plan).to_excel(excel, index=False)
-b1, b2, _ = st.columns([1, 1, 2])
+
+
+def _pdf() -> bytes:
+    from hub.datos import informe_pdf
+
+    datos = informe_pdf.Datos(plan, archivo.name, len(reporte), fecha, aviso_registro)
+    if resultado:
+        carga = resultado.get("carga")
+        datos.aplicada, datos.errores = resultado["cuando"], errores
+        datos.registro = (f"No se pudo anotar en el registro de cargas: {resultado['registro_error']}"
+                          if resultado.get("registro_error") else
+                          f"Anotada en el registro de cargas como {carga.nombre()}." if carga else None)
+    return informe_pdf.generar(datos)
+
+
+b1, b3, b2, _ = st.columns([1, 1, 1, 1])
 b1.download_button("Descargar desglose (Excel)", excel.getvalue(), icon=":material/download:",
                    file_name=f"plan_{fecha:%Y-%m-%d}.xlsx", width="stretch")
+b3.download_button("Informe aplicado (PDF)" if resultado else "Pre-informe (PDF)", _pdf, mime="application/pdf",
+                   icon=":material/picture_as_pdf:", width="stretch",
+                   file_name=f"{'informe_aplicado' if resultado else 'preinforme'}_{fecha:%Y-%m-%d}.pdf",
+                   help="Resumen con los montos, los conteos y todos los cambios por caso.")
 if b2.button("Volver a leer Notion", icon=":material/refresh:", width="stretch",
              help=f"Notion se leyó a las {datetime.fromtimestamp(notion['leido']):%H:%M}"):
     st.session_state.pop("carga_notion", None)
