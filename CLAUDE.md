@@ -22,7 +22,8 @@ Contexto para Claude Code. Responde en **español de México**, de forma clara y
 - **Reglas de la carga semanal** (`hub/datos/semanal.py`, reunión con Luis del 15 dic 2026): nuevos con
   Estado «Cliente» y Prioridad Baja; existentes solo saldo/interés/documentos/vencimiento (el Estado lo
   mueve Cobranza); Pagado/Resuelto que ya no viene pasa a «liquidado» conservando sus datos (reunión 23 dic;
-  liquidado que vuelve → Vigente); páginas sin clave, sin datos y con cuerpo vacío se eliminan; cada carga
+  liquidado que vuelve → Vigente; si vuelve con vencimiento posterior al guardado es deuda nueva y el Mes de
+  Origen se reinicia, si no se conserva, Luis 24 dic); páginas sin clave, sin datos y con cuerpo vacío se eliminan; cada carga
   aplicada se anota en «Registro de cargas semanales» (`hub/datos/registro.py`) y se avisa si se saltan semanas;
   los que ya no vienen sin estar pagados no se tocan (solo pasan a «Expirados» al mes 7, Luis 17 dic); prioridad por mes desde el Mes de Origen
   (1-2 Baja, 3-4 Media, 5-6 Alta) y del mes 7 en adelante «Expirados». La base de expirados (cartera

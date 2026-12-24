@@ -70,6 +70,7 @@ Cloud Run de las sucursales no se pone ninguna de las dos: la pestaña no aparec
 | Clave que ya existe | Actualiza Saldo, Interés, Saldo Total, Documentos y Vencimiento; recalcula Prioridad y Estatus morosidad. **No toca el Estado** |
 | Pagado/Resuelto que ya no viene | Estatus morosidad «liquidado»; conserva todo lo demás (sobre todo el Saldo). Su Saldo se suma como «Ingresado» en el pre-informe |
 | liquidado que vuelve a salir | Regresa a Vigente |
+| Pagado/Resuelto o liquidado que vuelve, ¿deuda nueva? | Si el vencimiento del reporte (el más antiguo de sus documentos) es posterior al que tenía en Notion, es deuda nueva: el Mes de Origen empieza de nuevo (Prioridad Baja). Si es igual o anterior, o falta alguna fecha, se conserva. El desglose dice por qué |
 | Página sin clave, sin datos y con el cuerpo vacío | A la papelera de Notion. Sin clave pero con datos: no se toca |
 | Pagado/Resuelto que vuelve a salir | Regresa su Estado a «Cliente» (regla escrita en la propiedad Estado) |
 | Vigente que ya no viene y no está pagado | No lo toca. Solo si ya pasó el mes 6 cambia su Estatus morosidad a «Expirados» |

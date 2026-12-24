@@ -102,6 +102,34 @@ def test_liquidado_que_vuelve_a_salir_regresa_a_vigente():
     assert c.valores["Estatus morosidad"] == "Vigente" and c.valores["Estado"] == "Cliente"
 
 
+def _fila_v(clave, vence):
+    return s.FilaReporte(clave, "CLIENTE", 1, vence, 80.0, 10.0, 90.0, "Hermosillo")
+
+
+def test_pagado_que_vuelve_con_deuda_nueva_reinicia_mes_de_origen():
+    # En Notion vencía el 01/11; el reporte trae un documento que vence después: deuda nueva.
+    pg = _pagina("p1", "00001", estado="Pagado/Resuelto", origen="Septiembre 2026", prioridad="Media")
+    (c,) = s.planear([pg], [_fila_v("00001", date(2026, 12, 10))], HOY).actualizaciones
+    assert c.caso == "volvio"
+    assert c.valores["Mes de Origen de Mora"] == s.nombre_mes(HOY) and c.valores["Prioridad"] == "Baja"
+    assert "Deuda nueva" in c.nota
+
+
+def test_pagado_que_vuelve_con_la_misma_deuda_conserva_mes_de_origen():
+    pg = _pagina("p1", "00001", estado="Pagado/Resuelto", origen="Septiembre 2026", prioridad="Baja")
+    (c,) = s.planear([pg], [_fila_v("00001", date(2026, 11, 1))], HOY).actualizaciones
+    assert "Mes de Origen de Mora" not in c.valores and c.valores["Prioridad"] != "Baja"
+    assert "Misma deuda" in c.nota
+
+
+def test_liquidado_sin_vencimiento_conserva_mes_de_origen():
+    pg = _pagina("p1", "00001", morosidad="liquidado", origen="Octubre 2026")
+    pg["properties"]["Vencimiento"]["date"] = None
+    (c,) = s.planear([pg], [_fila_v("00001", date(2026, 12, 10))], HOY).actualizaciones
+    assert c.caso == "volvio" and "Mes de Origen de Mora" not in c.valores
+    assert c.valores["Estatus morosidad"] == "Vigente" and "Sin vencimiento en Notion" in c.nota
+
+
 def _vacia(pid, cliente=""):
     return {"id": pid, "url": f"https://notion.so/{pid}", "created_time": "2026-09-22T18:00:00.000Z",
             "properties": {"Título": {"type": "title", "title": []},

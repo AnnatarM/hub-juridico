@@ -259,6 +259,29 @@ def _deuda(f: FilaReporte, con_sucursal: bool) -> dict:
     return v
 
 
+def deuda_nueva(f: FilaReporte, p: dict) -> tuple[bool, str]:
+    """¿Un Pagado/Resuelto o liquidado que vuelve a salir trae deuda nueva? (Luis, 24 dic 2026).
+
+    Si es deuda nueva, el Mes de Origen empieza de nuevo; si es la misma (p. ej. pago parcial), se
+    conserva. El reporte no trae el folio del documento, así que se usa el vencimiento: el del reporte
+    es el más antiguo de sus documentos; si aun ese es posterior al que estaba en Notion, todos los
+    documentos son nuevos. Si es igual o anterior, sigue al menos un documento de antes.
+    Devuelve (es_nueva, por qué) para el desglose.
+    """
+    try:  # Notion da AAAA-MM-DD (no usar _fecha: lee día primero)
+        antes = date.fromisoformat(str(p.get(P["vencimiento"]))[:10]) if p.get(P["vencimiento"]) else None
+    except ValueError:
+        antes = None
+    if not f.vencimiento or not antes:
+        falta = "el reporte" if not f.vencimiento else "Notion"
+        return False, f"Sin vencimiento en {falta}: no se puede saber si es deuda nueva; se conserva el Mes de Origen"
+    if f.vencimiento > antes:
+        return True, (f"Deuda nueva: vence el {f.vencimiento:%d/%m/%Y}, después del vencimiento anterior "
+                      f"({antes:%d/%m/%Y}); el Mes de Origen empieza de nuevo")
+    return False, (f"Misma deuda: el documento más antiguo vence el {f.vencimiento:%d/%m/%Y} "
+                   f"(antes {antes:%d/%m/%Y}); se conserva el Mes de Origen")
+
+
 def _origen(p: dict, pagina: dict) -> tuple[tuple[int, int] | None, bool]:
     """(año, mes) de origen y si hay que escribirlo (faltaba y se tomó de la fecha de creación)."""
     origen = leer_mes(p.get(P["origen"]))
@@ -343,6 +366,11 @@ def planear(paginas: list[dict], reporte: list[FilaReporte], hoy: date, con_sucu
         if not p.get(P["cliente"]):
             nuevos[P["cliente"]] = f.cliente
         origen, escribir_origen = _origen(p, pg)
+        volvio = p.get(P["estado"]) == PAGADO or p.get(P["morosidad"]) == LIQUIDADO
+        if volvio:
+            nueva, motivo = deuda_nueva(f, p)
+            if nueva:
+                origen, escribir_origen = (hoy.year, hoy.month), True
         if origen:
             mes = numero_mes(origen, hoy)
             nuevos[P["prioridad"]] = prioridad(mes, f.vencimiento, hoy)
@@ -358,6 +386,10 @@ def planear(paginas: list[dict], reporte: list[FilaReporte], hoy: date, con_sucu
             # reporte (saldo nuevo o pago parcial), regresa a «Cliente».
             nuevos[P["estado"]] = ESTADO_NUEVO
             notas.append("Estaba Pagado/Resuelto y volvió a salir en el reporte")
+        elif volvio:
+            notas.append("Estaba liquidado y volvió a salir en el reporte")
+        if volvio:
+            notas.append(motivo)
 
         cambian = {k: v for k, v in nuevos.items() if not _iguales(p.get(k), v)}
         if P["morosidad"] in cambian:
@@ -368,7 +400,7 @@ def planear(paginas: list[dict], reporte: list[FilaReporte], hoy: date, con_sucu
         plan.actualizaciones.append(Cambio(
             "actualizar", f.clave, p.get(P["cliente"]) or f.cliente, cambian,
             {k: p.get(k) for k in cambian}, pg["id"], pg.get("url"), "; ".join(notas),
-            "volvio" if P["estado"] in cambian else "expira" if cambian.get(P["morosidad"]) == EXPIRADO else "actualiza"))
+            "volvio" if volvio else "expira" if cambian.get(P["morosidad"]) == EXPIRADO else "actualiza"))
 
     for clave, existentes in por_clave.items():
         if clave in en_reporte:
@@ -405,8 +437,10 @@ CASOS = {
               "Mes de Origen = mes de la carga y Estatus morosidad «Vigente»."),
     "actualiza": ("Clientes que ya existían", "Solo se actualizan saldo, interés, saldo total, documentos y "
                   "vencimiento, y se recalcula la prioridad por el Mes de Origen. El Estado no se toca."),
-    "volvio": ("Pagado/Resuelto que volvieron a salir", "Estaban en Pagado/Resuelto y vienen otra vez en el "
-               "reporte: se actualiza su deuda y su Estado regresa a «Cliente»."),
+    "volvio": ("Pagado/Resuelto o liquidados que volvieron a salir", "Estaban en Pagado/Resuelto y vienen otra vez en el "
+               "reporte: se actualiza su deuda, su Estado regresa a «Cliente» y vuelven a Vigente. Si el vencimiento "
+               "del reporte es posterior al que tenían, es deuda nueva y el Mes de Origen empieza de nuevo (Prioridad "
+               "Baja); si no, es la misma deuda y se conserva."),
     "expira": ("Cumplen 6 meses", "Pasaron del mes 6 desde su Mes de Origen: Estatus morosidad «Expirados» "
                "(después van a cartera jurídica)."),
     "expira_sin_reporte": ("Cumplen 6 meses y ya no vienen", "Ya no vienen en el reporte y no están pagados: "
